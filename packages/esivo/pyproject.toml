@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: Apache-2.0
+# Esivo core package manifest.
+#
+# Standard library only: dependencies stay empty. Gate G-NODEPEND asserts
+# that wheel METADATA has an empty Requires-Dist; do not add dependencies.
+
+[build-system]
+# setuptools >= 77 is required for the PEP 639 SPDX license expression
+# (license = "Apache-2.0") used below.
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "esivo"
+version = "0.1.0.dev0"
+description = "Esivo engine core: v8 ledger, CLI, workspace binding, gate/line/manual-runtime skeletons."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+dependencies = []
+
+[project.scripts]
+esivo = "esivo.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+esivo = ["**/*.sql"]
