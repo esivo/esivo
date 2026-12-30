@@ -1,0 +1,86 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  acceptance:
+    name: acceptance (${{ matrix.os }} / Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - name: Check out
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install acceptance tooling
+        run: python -m pip install --disable-pip-version-check "build" "setuptools>=77" twine
+
+      - name: Run acceptance harness
+        run: python -I packages/esivo/acceptance/run_acceptance.py --workdir "${{ runner.temp }}/acceptance" --scan-range origin/main..HEAD
+
+      - name: Assert receipt completeness (pull requests)
+        if: github.event_name == 'pull_request'
+        run: |
+          python - <<'PY'
+          import json, pathlib, sys
+          r = json.loads(pathlib.Path(r"${{ runner.temp }}/acceptance/receipt.json").read_text(encoding="utf-8"))
+          gates = {k: (v.get("result") if isinstance(v, dict) else v) for k, v in r["gates"].items()}
+          expected = {"G-INSTALL", "G-BIND", "G-REJECT", "G-PRECHECK", "G-LANGUAGE", "G-PRIVACY", "G-NODEPEND"}
+          problems = []
+          if set(gates) != expected:
+              problems.append(f"gate set mismatch: {sorted(gates)}")
+          for name, result in sorted(gates.items()):
+              if "FAIL" in result:
+                  problems.append(f"FAIL gate: {name}={result}")
+          if not r.get("matrix_cell", {}).get("wheel_mode") is True:
+              problems.append("wheel_mode is not true")
+          cs = r.get("commit_scan", {})
+          count = cs.get("commit_count")
+          if type(count) is not int or count <= 0:
+              problems.append("commit_scan.commit_count must be positive")
+          if (r.get("build", {}).get("twine") or {}).get("exit_code") != 0:
+              problems.append("twine did not pass")
+          if problems:
+              print("RECEIPT INCOMPLETE:")
+              for p in problems:
+                  print(" -", p)
+              sys.exit(1)
+          print("receipt completeness OK: no FAIL gates, wheel mode, commits scanned, twine passed")
+          PY
+
+      - name: Upload receipts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: acceptance-receipt-${{ matrix.os }}-${{ matrix.python-version }}
+          path: |
+            ${{ runner.temp }}/acceptance/receipt.json
+            ${{ runner.temp }}/acceptance/summary.txt
+          if-no-files-found: error
