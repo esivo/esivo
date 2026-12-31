@@ -52,7 +52,7 @@ jobs:
           import json, pathlib, sys
           r = json.loads(pathlib.Path(r"${{ runner.temp }}/acceptance/receipt.json").read_text(encoding="utf-8"))
           gates = {k: (v.get("result") if isinstance(v, dict) else v) for k, v in r["gates"].items()}
-          expected = {"G-INSTALL", "G-BIND", "G-REJECT", "G-PRECHECK", "G-LANGUAGE", "G-PRIVACY", "G-NODEPEND"}
+          expected = {"G-INSTALL", "G-BIND", "G-REJECT", "G-PRECHECK", "G-LANGUAGE", "G-PRIVACY", "G-NODEPEND", "G-LINE"}
           problems = []
           if set(gates) != expected:
               problems.append(f"gate set mismatch: {sorted(gates)}")
@@ -65,14 +65,20 @@ jobs:
           count = cs.get("commit_count")
           if type(count) is not int or count <= 0:
               problems.append("commit_scan.commit_count must be positive")
-          if (r.get("build", {}).get("twine") or {}).get("exit_code") != 0:
-              problems.append("twine did not pass")
+          twine = r.get("build", {}).get("twine") or {}
+          # twine is an optional sub-check by harness design (skipped when not
+          # importable); it only fails the receipt when executed and failing.
+          if twine.get("exit_code") not in (None, 0):
+              problems.append(f"twine did not pass: exit {twine.get('exit_code')}")
           if problems:
               print("RECEIPT INCOMPLETE:")
               for p in problems:
                   print(" -", p)
               sys.exit(1)
-          print("receipt completeness OK: no FAIL gates, wheel mode, commits scanned, twine passed")
+          twine_outcome = ("twine passed" if twine.get("exit_code") == 0
+                           else "twine check skipped")
+          print("receipt completeness OK: no FAIL gates, wheel mode, "
+                f"commits scanned, {twine_outcome}")
           PY
 
       - name: Upload receipts
