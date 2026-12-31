@@ -75,8 +75,10 @@ jobs:
               for p in problems:
                   print(" -", p)
               sys.exit(1)
-          twine_outcome = "twine passed" if twine.get("exit_code") == 0 else "twine check skipped"
-          print(f"receipt completeness OK: no FAIL gates, wheel mode, commits scanned, {twine_outcome}")
+          twine_outcome = ("twine passed" if twine.get("exit_code") == 0
+                           else "twine check skipped")
+          print("receipt completeness OK: no FAIL gates, wheel mode, "
+                f"commits scanned, {twine_outcome}")
           PY
 
       - name: Upload receipts
