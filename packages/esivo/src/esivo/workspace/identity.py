@@ -47,8 +47,10 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
 import shutil
 import subprocess
+import tempfile
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -59,6 +61,7 @@ from esivo.errors import EsivoError
 from esivo.workspace.binding import (
     Binding,
     BindingUrlFormError,
+    is_safe_branch_name,
     normalize_https_url,
 )
 
@@ -151,14 +154,17 @@ def run_git(work_dir: os.PathLike | str, args: list[str]) -> str:
 
     Only local metadata reads are permitted here (``rev-parse``,
     ``remote get-url``); the environment pins GIT_TERMINAL_PROMPT=0
-    (never hang on a credential prompt) and GIT_OPTIONAL_LOCKS=0
-    (never refresh/rewrite the index as a side effect). No network
+    (never hang on a credential prompt), GIT_OPTIONAL_LOCKS=0
+    (never refresh/rewrite the index as a side effect) and
+    GIT_NO_LAZY_FETCH=1 (a partial clone must not implicitly fetch
+    missing objects during a metadata read; S-02). No network
     operation is reachable through this path by construction.
     """
     exe = git_executable()
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_NO_LAZY_FETCH"] = "1"
     try:
         proc = subprocess.run(
             [exe, *args],
@@ -178,29 +184,166 @@ def run_git(work_dir: os.PathLike | str, args: list[str]) -> str:
     return proc.stdout.strip()
 
 
-def branch_exists(work_dir: os.PathLike | str, branch: str) -> bool:
-    """True when a local branch ``refs/heads/<branch>`` exists.
+def _branch_ref_record(
+    work_dir: os.PathLike | str,
+    branch: str,
+) -> Optional[dict]:
+    """Single-read capture of the branch ref (D2/D3).
 
-    Read-only metadata probe (``rev-parse --verify``); no network, no
-    index write. Malformed branch names (empty, leading dash,
-    whitespace) return False rather than probing git at all.
+    ONE ``git for-each-ref refs/heads/<branch>`` call captures the
+    canonical refname, object id, symref target, and object type.
+    Refusals, all fail-closed:
+    * the captured refname must equal ``refs/heads/<branch>``
+      CHARACTER FOR CHARACTER (D3: on case-insensitive filesystems
+      git would happily resolve ``main`` to an existing ``MAIN`` -
+      esivo requires the exact spelling; a mismatch returns None);
+    * a non-empty symref means the ref is SYMBOLIC (A6: show-ref
+      would silently follow it, possibly into a tag) - returns None;
+    * the object type must be ``commit`` (A3: annotated tag objects
+      refuse).
+
+    After this single capture every downstream decision uses the
+    captured object id only - the ref is never re-resolved by name,
+    which closes the swap-between-calls TOCTOU window (D2).
     """
-    name = branch.strip()
-    if (
-        not name
-        or name.startswith("-")
-        or any(ch.isspace() or ord(ch) < 32 for ch in name)
-        or name.startswith("refs/heads/")
-    ):
-        return False
+    if not is_safe_branch_name(branch):
+        return None
+    expected = f"refs/heads/{branch}"
+    # Replacement isolation (Q-01): without --no-replace-objects a
+    # replacement mapping a tag object onto a commit makes the
+    # capture report a TAG reference as a commit - the gate would
+    # flip from refuse to pass.
+    rc, out = _git_rc(
+        work_dir,
+        ["for-each-ref", expected,
+         "--format=%(refname)%00%(objectname)%00%(symref)%00%"
+         "(objecttype)"],
+        no_replace=True,
+    )
+    if rc != 0 or not out:
+        return None
+    fields = out.split("\x00")
+    if len(fields) < 4:
+        return None
+    refname = fields[0]
+    oid = fields[1]
+    symref = fields[2]
+    objecttype = fields[3].splitlines()[0] if fields[3] else ""
+    if refname != expected:  # exact, case-sensitive compare (D3)
+        return None
+    if symref:  # symbolic ref: show-ref would follow it (A6)
+        return None
+    if objecttype != "commit":
+        return None
+    if not GIT_SHA_RE.fullmatch(oid or ""):
+        return None
+    return {"refname": refname, "oid": oid, "objecttype": objecttype}
+
+
+def branch_exists(work_dir: os.PathLike | str, branch: str) -> bool:
+    """True when a DIRECT local branch ``refs/heads/<branch>`` exists.
+
+    Exact-case semantics (D3): ``MAIN`` does not satisfy a request
+    for ``main``; padded values are rejected, not normalized (S1).
+    Symbolic refs and non-commit refs return False (same capture as
+    :func:`resolve_local_branch`). Branch names outside the shared
+    safe-literal grammar
+    (:func:`esivo.workspace.binding.is_safe_branch_name`) return
+    False without probing git at all.
+    """
+    return _branch_ref_record(work_dir, branch) is not None
+
+
+def _create_exclusive_graft_file() -> str:
+    """Create an exclusively-owned, EMPTY graft file for probe
+    isolation (D1).
+
+    ``GIT_GRAFT_FILE`` pointing at a predictable path can be SQUATTED:
+    an attacker pre-writes parent mappings there and the probe reads
+    the forged grafts. This helper creates a random-named file with
+    ``O_CREAT | O_EXCL`` - the path is guaranteed to exist, be empty,
+    and belong to this process (an empty graft file means "no
+    grafts"). Creation failure is fail-closed: the caller refuses to
+    probe rather than run with unknown graft state. The caller must
+    unlink the file after use.
+    """
+    last_error: Optional[OSError] = None
+    for _ in range(4):
+        candidate = os.path.join(
+            tempfile.gettempdir(),
+            f"esivo-graft-isolation-{secrets.token_hex(16)}")
+        try:
+            handle = os.open(candidate,
+                             os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                             0o600)
+            os.close(handle)
+            return candidate
+        except FileExistsError as exc:
+            last_error = exc  # astronomically unlikely; retry
+        except OSError as exc:
+            last_error = exc
+            break
+    raise GitUnavailableError(
+        "graft isolation failed: cannot create an exclusive empty "
+        f"graft file ({last_error}); refusing to probe with unknown "
+        "graft state")
+
+
+def _git_rc(
+    work_dir: os.PathLike | str,
+    args: list[str],
+    no_replace: bool = False,
+    no_fetch: bool = False,
+) -> tuple[int, str]:
+    """Run a local, read-only git command; return ``(rc, stdout)``.
+
+    Never raises for git nonzero exits (callers decide what an exit
+    means); only process-launch/infrastructure failures raise
+    (:class:`GitUnavailableError``, including graft-isolation
+    failure - fail-closed, D1). Every probe subprocess runs with a
+    hardened environment:
+
+    * ``GIT_TERMINAL_PROMPT=0`` - never hang on a credential prompt;
+    * ``GIT_OPTIONAL_LOCKS=0`` - never refresh the index as a side
+      effect;
+    * ``GIT_NO_LAZY_FETCH=1`` - a partial clone (promisor remote)
+      must not implicitly fetch a missing object during a probe
+      (Trace2-verified trigger: show-ref on a branch whose head
+      object is missing);
+    * with *no_replace*: ``--no-replace-objects`` AND
+      ``GIT_GRAFT_FILE`` pointing at an exclusively created, random,
+      EMPTY file (D1) - replacement grafts AND traditional
+      ``info/grafts`` AND path-squatting cannot rewrite what the
+      probe observes.
+
+    With *no_fetch* the args are additionally prefixed with
+    ``-c remote.<name>.url=`` for every configured remote, so any
+    surviving lazy-fetch attempt fails instantly against an empty
+    URL. No network operation is reachable here.
+    """
     exe = git_executable()
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    graft_path: Optional[str] = None
+    argv = [exe]
+    if no_replace:
+        argv.append("--no-replace-objects")
+        graft_path = _create_exclusive_graft_file()
+        env["GIT_GRAFT_FILE"] = graft_path
     try:
+        # S-01: the remote enumeration lives inside the try/finally so
+        # the graft isolation file is cleaned up even if the
+        # enumeration fails.
+        if no_fetch:
+            rc, remotes_out = _git_rc_plain(work_dir, ["remote"])
+            if rc == 0:
+                for remote_name in remotes_out.split():
+                    argv += ["-c", f"remote.{remote_name}.url="]
+        argv += args
         proc = subprocess.run(
-            [exe, "rev-parse", "--verify", "--quiet",
-             f"refs/heads/{name}"],
+            argv,
             cwd=str(work_dir),
             capture_output=True,
             text=True,
@@ -210,7 +353,152 @@ def branch_exists(work_dir: os.PathLike | str, branch: str) -> bool:
         )
     except OSError as exc:
         raise GitUnavailableError(f"git execution failed: {exc}") from exc
-    return proc.returncode == 0
+    finally:
+        if graft_path is not None:
+            try:
+                os.unlink(graft_path)
+            except OSError:
+                pass
+    return proc.returncode, proc.stdout.strip()
+
+
+def _git_rc_plain(
+    work_dir: os.PathLike | str,
+    args: list[str],
+) -> tuple[int, str]:
+    """``_git_rc`` without any argument rewriting (read-only use);
+    carries the same hardened environment (no lazy fetch)."""
+    exe = git_executable()
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    try:
+        proc = subprocess.run(
+            [exe, *args],
+            cwd=str(work_dir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+    except OSError as exc:
+        raise GitUnavailableError(f"git execution failed: {exc}") from exc
+    return proc.returncode, proc.stdout.strip()
+
+
+GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def resolve_local_branch(
+    work_dir: os.PathLike | str,
+    branch: str,
+) -> Optional[str]:
+    """Resolve a REAL, DIRECT, EXACTLY-SPELLED local branch to its
+    head commit id (single-read capture, D2/D3).
+
+    ONE ``git for-each-ref`` capture (see
+    :func:`_branch_ref_record`) verifies: the canonical refname
+    matches ``refs/heads/<branch>`` character for character (D3 -
+    ``MAIN`` never satisfies ``main``), the ref is not symbolic (A6 -
+    show-ref would silently follow it), and the object type is
+    ``commit`` (A3 - tag objects refuse). The branch does not exist
+    under that exact spelling otherwise. The returned object id is
+    the ONLY handle downstream decisions may use - the ref is never
+    re-resolved by name (D2 TOCTOU closed). Returns the commit SHA,
+    or None.
+    """
+    record = _branch_ref_record(work_dir, branch)
+    if record is None:
+        return None
+    return record["oid"]
+
+
+def local_object_map(work_dir: os.PathLike | str) -> dict[str, str]:
+    """Enumerate the LOCAL object store: ``{sha: type}`` (public).
+
+    This probe has NO fetch semantics and must run BEFORE any git
+    call that could trigger a lazy fetch (review ordering rule: the
+    existence enumeration happens first; everything after it only
+    looks up this map or runs with ``GIT_NO_LAZY_FETCH=1``).
+    """
+    return _local_object_map(work_dir)
+
+
+def _local_object_map(work_dir: os.PathLike | str) -> dict[str, str]:
+    """Enumerate the LOCAL object store: ``{sha: type}``.
+
+    ``git cat-file --batch-all-objects --batch-check`` reads the local
+    object database directly (loose + packed). It runs no fetch
+    machinery at all - in a partial clone (promisor remote) a
+    promised-but-missing object is simply absent from the listing,
+    which is exactly the truthful answer the merge-evidence gate
+    needs (a bare ``cat-file -e``/-t is promisor-aware and would
+    claim a missing object "exists"). Read-only; writes nothing.
+    """
+    rc, out = _git_rc(
+        work_dir,
+        ["cat-file", "--batch-all-objects",
+         "--batch-check=%(objectname) %(objecttype)"],
+        no_replace=True,
+    )
+    mapping: dict[str, str] = {}
+    if rc != 0:
+        return mapping
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1] in ("commit", "tree", "blob",
+                                            "tag"):
+            mapping[parts[0]] = parts[1]
+    return mapping
+
+
+def git_object_type(
+    work_dir: os.PathLike | str,
+    sha: str,
+) -> Optional[str]:
+    """Existence + type of *sha* in the LOCAL object store.
+
+    Implemented over the direct enumeration in
+    :func:`_local_object_map` (no fetch machinery, no promisor
+    semantics): a promised-but-missing object in a partial clone
+    returns None, so callers refuse without any lazy fetch; a
+    replacement graft cannot change the enumerated type. Returns
+    ``commit``/``tree``/``blob``/``tag``, or None when the object is
+    absent/unreadable.
+    """
+    if not GIT_SHA_RE.fullmatch(sha or ""):
+        return None
+    return _local_object_map(work_dir).get(sha)
+
+
+def is_ancestor(
+    work_dir: os.PathLike | str,
+    sha: str,
+    commit_sha: str,
+) -> bool:
+    """True when commit *sha* is an ancestor of commit *commit_sha*.
+
+    Both arguments must be fixed 40-hex object ids - callers resolve
+    refs (branches) to their head commit first, so no revision
+    expression or ref-namespace fallback can influence the verdict.
+    Runs ``git merge-base --is-ancestor`` under
+    ``--no-replace-objects`` (replacement grafts cannot rewrite the
+    ancestry) with lazy fetch neutralized (a missing object fails
+    fast instead of fetching). Returns False for any nonzero exit.
+    """
+    if not GIT_SHA_RE.fullmatch(sha or ""):
+        return False
+    if not GIT_SHA_RE.fullmatch(commit_sha or ""):
+        return False
+    rc, _ = _git_rc(
+        work_dir,
+        ["merge-base", "--is-ancestor", sha, commit_sha],
+        no_replace=True,
+        no_fetch=True,
+    )
+    return rc == 0
 
 
 def canonical_path(path: os.PathLike | str) -> str:

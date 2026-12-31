@@ -1,0 +1,1031 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Machine bindings loader (`coord-hosts.toml`), migration helper, and safety gates.
+
+Loads and validates host and executor machine bindings using the Python
+standard library ``tomllib`` only (no PyYAML dependency):
+
+- Whitelist fields are strictly limited to ``schema_version``, ``hosts``
+  (``python_path`` / ``ssh_alias`` / ``scp_path``), and ``executors``
+  (``kind`` in ``{orca_agent, box_ssh, local_cli}``, ``binary_path``).
+- Rejects missing ``schema_version``, legacy policy keys, dual-file
+  coexistence with ``coord-models.yaml``, ``t3_fixture`` in production
+  executors, two-source key overlap with the in-repo seed field set,
+  ``local x claude`` (Gate b), and any ``push`` executor (Gate h).
+- Credential reads are explicitly stubbed and refused: secret values are
+  never read, stored in a database, or logged.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import tomllib
+from typing import Any, Iterable, Mapping
+
+from . import checkout
+from .errors import CoordKitError
+
+SUPPORTED_SCHEMA_VERSION = 1
+DEFAULT_HOSTS_FILENAME = "coord-hosts.toml"
+LEGACY_MODELS_YAML_FILENAME = "coord-models.yaml"
+DEFAULT_HOSTS_PATH = Path(__file__).resolve().parent.parent / DEFAULT_HOSTS_FILENAME
+#: Default out-of-repo legacy `coord-models.yaml` locations checked alongside
+#: the sibling file for dual-file coexistence. Empty by default so no
+#: machine-specific user path is hardcoded; callers supply explicit paths via
+#: `default_paths` or `legacy_yaml_path`.
+DEFAULT_LEGACY_MODELS_YAML_PATHS: tuple[str, ...] = ()
+
+# Neutral, portable defaults for split-migration parameters (no host-specific paths).
+_DEFAULT_LOCAL_PYTHON: str = "python3"
+_DEFAULT_LOCAL_SCP: str = "scp"
+_DEFAULT_SSH_BINARY: str = "ssh"
+# No hardcoded fallback SSH alias; callers must pass box_ssh_alias or declare
+# ssh_alias / --environment inside the legacy YAML being migrated.
+_DEFAULT_BOX_SSH_ALIAS: str | None = None
+
+ALLOWED_TOP_LEVEL_KEYS = frozenset(("schema_version", "hosts", "executors"))
+ALLOWED_HOST_LEAF_KEYS = frozenset(("python_path", "ssh_alias", "scp_path"))
+ALLOWED_EXECUTOR_LEAF_KEYS = frozenset(("kind", "binary_path"))
+ALLOWED_EXECUTOR_KINDS = frozenset(("orca_agent", "box_ssh", "local_cli"))
+FORBIDDEN_EXECUTOR_KINDS = frozenset(("t3_fixture",))
+
+#: Canonical leaf key set of coord-hosts.toml (must be disjoint from D3_SEED_FIELD_NAMES).
+HOSTS_LEAF_FIELD_NAMES = (
+    frozenset(("schema_version",)) | ALLOWED_HOST_LEAF_KEYS | ALLOWED_EXECUTOR_LEAF_KEYS
+)
+
+#: Canonical field names owned by the in-repo coord-models seed and registry.
+D3_SEED_FIELD_NAMES = frozenset(
+    (
+        "channel",
+        "role",
+        "roles",
+        "priority",
+        "agent",
+        "host",
+        "probe_kind",
+        "model",
+        "models",
+        "default_model",
+        "effort",
+        "parallel_cap",
+        "enabled",
+        "disabled_reason",
+        "executor",
+        "workers",
+        "reviewers",
+    )
+)
+
+#: Legacy policy / strategy keys explicitly forbidden in coord-hosts.toml.
+FORBIDDEN_POLICY_KEYS = frozenset(
+    (
+        "ladder",
+        "override",
+        "threshold",
+        "thresholds",
+        "order",
+        "channel_order",
+        "workers",
+        "reviewers",
+        "coordinator_fallback",
+        "role",
+        "roles",
+        "priority",
+        "agent",
+        "model",
+        "models",
+        "default_model",
+        "effort",
+        "parallel_cap",
+        "probe_kind",
+        "positioning",
+        "weekday_window",
+        "fallback_policy",
+        "quota_probe",
+        "profile",
+        "patch_file",
+        "provider",
+        "flags",
+        "doc_ref",
+    )
+)
+
+DEFAULT_SEED_HOST_DOMAIN = frozenset(("local", "box"))
+
+#: Sensitive credential filenames/markers forbidden in attachments and never read by coord-kit.
+CREDENTIAL_BASENAMES = frozenset(
+    (
+        "coord-credentials.toml",
+        "coord-credentials.yaml",
+        ".credentials.json",
+        "auth.json",
+    )
+)
+
+_SSH_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_CLAUDE_STEM_RE = re.compile(r"(?:^|[-_.])claude(?:$|[-_.])", re.IGNORECASE)
+_PUSH_TOKEN_RE = re.compile(r"(?:^|[\s/\\_-])push(?:$|[\s/\\._-])", re.IGNORECASE)
+_BINARY_SUFFIXES = (".exe", ".cmd", ".bat", ".sh", ".ps1", ".com")
+
+
+@dataclass(frozen=True)
+class HostBinding:
+    """Machine-level paths and SSH alias for one host."""
+
+    host_id: str
+    python_path: str | None = None
+    ssh_alias: str | None = None
+    scp_path: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "host_id": self.host_id,
+            "python_path": self.python_path,
+            "ssh_alias": self.ssh_alias,
+            "scp_path": self.scp_path,
+        }
+
+
+@dataclass(frozen=True)
+class ExecutorBinding:
+    """Production executor binary binding (kind in {orca_agent, box_ssh, local_cli})."""
+
+    name: str
+    kind: str
+    binary_path: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "kind": self.kind,
+            "binary_path": self.binary_path,
+        }
+
+
+@dataclass(frozen=True)
+class HostsConfig:
+    """Validated coord-hosts.toml configuration."""
+
+    schema_version: int
+    hosts: dict[str, HostBinding]
+    executors: dict[str, ExecutorBinding]
+    source_path: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "source_path": self.source_path,
+            "hosts": {k: v.to_dict() for k, v in sorted(self.hosts.items())},
+            "executors": {k: v.to_dict() for k, v in sorted(self.executors.items())},
+        }
+
+
+def _call_checkout(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """Invoke a checkout helper and map CheckoutError to CoordKitError."""
+    checkout_err = getattr(checkout, "CheckoutError", None)
+    if checkout_err is None:
+        return fn(*args, **kwargs)
+    try:
+        return fn(*args, **kwargs)
+    except checkout_err as exc:
+        raise CoordKitError(
+            exc.code,
+            exc.message,
+            detail=exc.detail,
+            cause_exit_code=exc.cause_exit_code,
+        ) from exc
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _strip_binary_suffix(name: str) -> str:
+    low = name.lower()
+    for suf in _BINARY_SUFFIXES:
+        if low.endswith(suf):
+            return name[: -len(suf)]
+    return name
+
+
+def is_claude_binary(binary_path: str) -> bool:
+    """Gate b: identify whether binary_path names a Claude CLI."""
+    if not isinstance(binary_path, str) or not binary_path.strip():
+        return False
+    base = os.path.basename(binary_path.strip().replace("\\", "/"))
+    stem = _strip_binary_suffix(base)
+    return _CLAUDE_STEM_RE.search(stem) is not None
+
+
+def is_push_binary(binary_path: str) -> bool:
+    """Gate h: reject any executor binary naming a push operation."""
+    if not isinstance(binary_path, str):
+        return False
+    return _PUSH_TOKEN_RE.search(binary_path.strip()) is not None
+
+
+def is_credential_path(path: Path | str) -> bool:
+    """Identify known credential files/paths forbidden from attachments and coord-kit reads."""
+    p = Path(path)
+    # Edge whitespace never disguises a credential name ('auth.json ' is 'auth.json').
+    name = p.name.strip().lower()
+    if name in CREDENTIAL_BASENAMES:
+        return True
+    norm = str(p).replace("\\", "/").lower()
+    if "/.claude/.credentials" in norm or "/.codex/auth.json" in norm:
+        return True
+    if "coord-credentials." in name:
+        return True
+    return False
+
+
+def read_credential_stub(key_name: str) -> dict[str, Any]:
+    """Credential boundary refusal stub.
+
+    coord-kit NEVER reads credentials, NEVER double-reads, and NEVER persists or logs
+    credential values. Credential ownership stays strictly outside this loader
+    (`coord-credentials.toml`).
+    """
+    raise CoordKitError(
+        "CREDENTIAL_ACCESS_FORBIDDEN",
+        (
+            f"credential read stub refused key {key_name!r}: coord-kit never reads, "
+            "stores, or logs secret values"
+        ),
+        detail={
+            "key_name": key_name,
+            "policy": "stub_only_never_read_never_store_never_log",
+        },
+    )
+
+
+def assert_seed_no_local_claude(seed_channels: Iterable[Mapping[str, Any]]) -> None:
+    """Gate b cross-assertion: reject any D3 seed channel pairing (agent='claude', host='local')."""
+    for ch in seed_channels:
+        agent = str(ch.get("agent", "")).strip().lower()
+        host = str(ch.get("host", "")).strip().lower()
+        if host == "local" and agent == "claude":
+            raise CoordKitError(
+                "LOCAL_CLAUDE_FORBIDDEN",
+                (
+                    "Gate b hard ban: D3 seed contains forbidden "
+                    f"(agent='claude', host='local') entry: {dict(ch)}"
+                ),
+                detail={"agent": agent, "host": host, "channel": ch.get("channel")},
+            )
+
+
+def collect_hosts_leaf_keys(doc: Mapping[str, Any]) -> set[str]:
+    """Collect all leaf field names in a coord-hosts.toml document.
+
+    Host identifiers under `[hosts.<host_id>]` and executor names under `[executors.<name>]`
+    are foreign/instance keys and are NOT included as schema leaf field names.
+    """
+    leaves: set[str] = set()
+    for top_key, top_val in doc.items():
+        if top_key == "hosts" and isinstance(top_val, Mapping):
+            for _host_id, host_tbl in top_val.items():
+                if isinstance(host_tbl, Mapping):
+                    for k, v in host_tbl.items():
+                        if isinstance(v, Mapping):
+                            leaves.add(k)
+                            leaves.update(_collect_all_nested_keys(v))
+                        else:
+                            leaves.add(k)
+        elif top_key == "executors" and isinstance(top_val, Mapping):
+            for _exec_name, exec_tbl in top_val.items():
+                if isinstance(exec_tbl, Mapping):
+                    for k, v in exec_tbl.items():
+                        if isinstance(v, Mapping):
+                            leaves.add(k)
+                            leaves.update(_collect_all_nested_keys(v))
+                        else:
+                            leaves.add(k)
+        elif isinstance(top_val, Mapping):
+            leaves.add(top_key)
+            leaves.update(_collect_all_nested_keys(top_val))
+        else:
+            leaves.add(top_key)
+    return leaves
+
+
+def _collect_all_nested_keys(tbl: Mapping[str, Any]) -> set[str]:
+    out: set[str] = set()
+    for k, v in tbl.items():
+        out.add(k)
+        if isinstance(v, Mapping):
+            out.update(_collect_all_nested_keys(v))
+    return out
+
+
+def assert_two_source_non_overlap(
+    doc: Mapping[str, Any],
+    *,
+    seed_fields: frozenset[str] = D3_SEED_FIELD_NAMES,
+    seed_host_domain: frozenset[str] = DEFAULT_SEED_HOST_DOMAIN,
+) -> None:
+    """Enforce the two-source non-overlap invariant between hosts config and seed schema.
+
+    1. The coord-hosts leaf key set and the seed field name set must be disjoint.
+    2. All ``hosts.<host_id>`` keys (foreign keys) must belong to ``seed_host_domain``.
+    """
+    leaf_keys = collect_hosts_leaf_keys(doc)
+    overlap = sorted(leaf_keys & set(seed_fields))
+    if overlap:
+        raise CoordKitError(
+            "HOSTS_SEED_KEY_OVERLAP",
+            f"coord-hosts leaf keys overlap D3 seed fields: {overlap}",
+            detail={"overlap_keys": overlap, "leaf_keys": sorted(leaf_keys)},
+        )
+    hosts_tbl = doc.get("hosts")
+    if isinstance(hosts_tbl, Mapping):
+        unknown_hosts = sorted(set(hosts_tbl.keys()) - set(seed_host_domain))
+        if unknown_hosts:
+            raise CoordKitError(
+                "HOSTS_UNKNOWN_HOST",
+                (
+                    "coord-hosts contains host IDs outside D3 seed host domain "
+                    f"{sorted(seed_host_domain)}: {unknown_hosts}"
+                ),
+                detail={
+                    "unknown_hosts": unknown_hosts,
+                    "seed_host_domain": sorted(seed_host_domain),
+                },
+            )
+
+
+def _check_forbidden_policy_keys_recursive(doc: Mapping[str, Any], *, prefix: str = "") -> None:
+    for key, val in doc.items():
+        path_key = f"{prefix}.{key}" if prefix else key
+        # Allow host_ids under `hosts` and executor instance names under `executors`
+        # to be validated separately, while still checking every nested table and
+        # any direct policy key.
+        if prefix == "" and key in FORBIDDEN_POLICY_KEYS:
+            raise CoordKitError(
+                "HOSTS_FORBIDDEN_KEY",
+                f"legacy policy/strategy key {key!r} is forbidden in coord-hosts.toml",
+                detail={"forbidden_key": key, "path": path_key},
+            )
+        if prefix != "" and key in FORBIDDEN_POLICY_KEYS:
+            # Do not mistake host_id / executor_name unless it is a leaf or nested policy key.
+            if prefix not in ("hosts", "executors"):
+                raise CoordKitError(
+                    "HOSTS_FORBIDDEN_KEY",
+                    (
+                        f"legacy policy/strategy key {key!r} at {path_key!r} "
+                        "is forbidden in coord-hosts.toml"
+                    ),
+                    detail={"forbidden_key": key, "path": path_key},
+                )
+        if isinstance(val, Mapping):
+            _check_forbidden_policy_keys_recursive(val, prefix=path_key)
+
+
+def validate_coord_hosts_doc(
+    doc: Mapping[str, Any],
+    *,
+    source_path: str | None = None,
+    seed_fields: frozenset[str] = D3_SEED_FIELD_NAMES,
+    seed_host_domain: frozenset[str] = DEFAULT_SEED_HOST_DOMAIN,
+    seed_channels: Iterable[Mapping[str, Any]] | None = None,
+) -> HostsConfig:
+    """Validate a parsed TOML mapping against schema whitelist, seed non-overlap, and Gate b/h."""
+    if not isinstance(doc, Mapping):
+        raise CoordKitError("HOSTS_CONFIG_INVALID", "coord-hosts.toml root must be a TOML table")
+
+    # 1. Missing schema_version check (explicit rejection case)
+    if "schema_version" not in doc:
+        raise CoordKitError(
+            "HOSTS_SCHEMA_VERSION_MISSING",
+            "coord-hosts.toml is missing required 'schema_version'",
+            detail={"source_path": source_path},
+        )
+    sv = doc["schema_version"]
+    if type(sv) is not int or sv != SUPPORTED_SCHEMA_VERSION:
+        raise CoordKitError(
+            "HOSTS_CONFIG_INVALID",
+            (
+                f"unsupported coord-hosts.toml schema_version={sv!r}; "
+                f"expected {SUPPORTED_SCHEMA_VERSION}"
+            ),
+            detail={"schema_version": sv, "expected": SUPPORTED_SCHEMA_VERSION},
+        )
+
+    # 2. Legacy policy keys check (before generic unknown key error so diagnostics stay explicit)
+    _check_forbidden_policy_keys_recursive(doc)
+
+    # 3. Two-source non-overlap assertion (leaf keys vs D3 seed fields + host domain)
+    assert_two_source_non_overlap(
+        doc,
+        seed_fields=seed_fields,
+        seed_host_domain=seed_host_domain,
+    )
+
+    # 4. Top-level whitelist
+    unknown_top = sorted(set(doc.keys()) - set(ALLOWED_TOP_LEVEL_KEYS))
+    if unknown_top:
+        raise CoordKitError(
+            "HOSTS_CONFIG_INVALID",
+            f"coord-hosts.toml has disallowed top-level keys: {unknown_top}",
+            detail={"unknown_keys": unknown_top},
+        )
+
+    # 5. Validate [hosts]
+    raw_hosts = doc.get("hosts")
+    if not isinstance(raw_hosts, Mapping) or not raw_hosts:
+        raise CoordKitError(
+            "HOSTS_CONFIG_INVALID", "coord-hosts.toml requires non-empty [hosts] table"
+        )
+
+    hosts_out: dict[str, HostBinding] = {}
+    for host_id, h_tbl in raw_hosts.items():
+        if not isinstance(h_tbl, Mapping):
+            raise CoordKitError(
+                "HOSTS_CONFIG_INVALID",
+                f"[hosts.{host_id}] must be a table",
+                detail={"host_id": host_id},
+            )
+        bad_h_keys = sorted(set(h_tbl.keys()) - set(ALLOWED_HOST_LEAF_KEYS))
+        if bad_h_keys:
+            raise CoordKitError(
+                "HOSTS_CONFIG_INVALID",
+                f"[hosts.{host_id}] contains disallowed keys: {bad_h_keys}",
+                detail={"host_id": host_id, "disallowed_keys": bad_h_keys},
+            )
+        py_path = h_tbl.get("python_path")
+        ssh_alias = h_tbl.get("ssh_alias")
+        scp_path = h_tbl.get("scp_path")
+        for fname, fval in (
+            ("python_path", py_path),
+            ("ssh_alias", ssh_alias),
+            ("scp_path", scp_path),
+        ):
+            if fval is not None:
+                if not isinstance(fval, str) or not fval.strip() or _has_control_chars(fval):
+                    raise CoordKitError(
+                        "HOSTS_CONFIG_INVALID",
+                        f"[hosts.{host_id}].{fname} must be a non-empty clean string",
+                        detail={"host_id": host_id, "field": fname},
+                    )
+        if ssh_alias is not None and not _SSH_ALIAS_RE.fullmatch(ssh_alias):
+            raise CoordKitError(
+                "HOSTS_CONFIG_INVALID",
+                f"[hosts.{host_id}].ssh_alias {ssh_alias!r} contains disallowed characters",
+                detail={"host_id": host_id, "ssh_alias": ssh_alias},
+            )
+        if host_id == "box" and not ssh_alias:
+            raise CoordKitError(
+                "HOSTS_CONFIG_INVALID",
+                "[hosts.box] requires 'ssh_alias'",
+                detail={"host_id": "box"},
+            )
+        hosts_out[host_id] = HostBinding(
+            host_id=host_id,
+            python_path=py_path,
+            ssh_alias=ssh_alias,
+            scp_path=scp_path,
+        )
+
+    # 6. Validate [executors]
+    raw_executors = doc.get("executors")
+    if not isinstance(raw_executors, Mapping) or not raw_executors:
+        raise CoordKitError(
+            "HOSTS_CONFIG_INVALID", "coord-hosts.toml requires non-empty [executors] table"
+        )
+
+    executors_out: dict[str, ExecutorBinding] = {}
+    for exec_name, e_tbl in raw_executors.items():
+        if exec_name in FORBIDDEN_EXECUTOR_KINDS:
+            raise CoordKitError(
+                "HOSTS_FORBIDDEN_EXECUTOR",
+                (
+                    f"executor {exec_name!r} is an out-of-repo fixture and forbidden "
+                    "as in-repo production executor"
+                ),
+                detail={"executor": exec_name},
+            )
+        if not isinstance(e_tbl, Mapping):
+            raise CoordKitError(
+                "HOSTS_CONFIG_INVALID",
+                f"[executors.{exec_name}] must be a table",
+                detail={"executor": exec_name},
+            )
+        bad_e_keys = sorted(set(e_tbl.keys()) - set(ALLOWED_EXECUTOR_LEAF_KEYS))
+        if bad_e_keys:
+            raise CoordKitError(
+                "HOSTS_CONFIG_INVALID",
+                f"[executors.{exec_name}] contains disallowed keys: {bad_e_keys}",
+                detail={"executor": exec_name, "disallowed_keys": bad_e_keys},
+            )
+        kind = e_tbl.get("kind")
+        binary_path = e_tbl.get("binary_path")
+        if kind in FORBIDDEN_EXECUTOR_KINDS:
+            raise CoordKitError(
+                "HOSTS_FORBIDDEN_EXECUTOR",
+                f"executor {exec_name!r} kind={kind!r} is forbidden in production coord-hosts.toml",
+                detail={"executor": exec_name, "kind": kind},
+            )
+        if not isinstance(kind, str) or kind not in ALLOWED_EXECUTOR_KINDS:
+            raise CoordKitError(
+                "HOSTS_CONFIG_INVALID",
+                (
+                    f"[executors.{exec_name}].kind must be in {sorted(ALLOWED_EXECUTOR_KINDS)}, "
+                    f"got {kind!r}"
+                ),
+                detail={"executor": exec_name, "kind": kind},
+            )
+        if (
+            not isinstance(binary_path, str)
+            or not binary_path.strip()
+            or _has_control_chars(binary_path)
+        ):
+            raise CoordKitError(
+                "HOSTS_CONFIG_INVALID",
+                f"[executors.{exec_name}].binary_path must be a non-empty clean string",
+                detail={"executor": exec_name},
+            )
+        if is_credential_path(binary_path):
+            raise CoordKitError(
+                "CREDENTIAL_ACCESS_FORBIDDEN",
+                f"[executors.{exec_name}].binary_path points to a credential path: {binary_path!r}",
+                detail={"executor": exec_name},
+            )
+        # Gate h: no push capability in executor binary_path
+        if is_push_binary(binary_path):
+            raise CoordKitError(
+                "PUSH_FORBIDDEN",
+                (
+                    f"Gate h violation: executor {exec_name!r} binary_path contains "
+                    f"forbidden 'push': {binary_path!r}"
+                ),
+                detail={"executor": exec_name, "binary_path": binary_path},
+            )
+        # Gate b: local x claude hard ban
+        if kind == "local_cli" and is_claude_binary(binary_path):
+            raise CoordKitError(
+                "LOCAL_CLAUDE_FORBIDDEN",
+                (
+                    f"Gate b hard ban: local_cli executor {exec_name!r} identifies as claude "
+                    f"({binary_path!r})"
+                ),
+                detail={"executor": exec_name, "kind": kind, "binary_path": binary_path},
+            )
+        if "local" in exec_name.lower() and is_claude_binary(binary_path):
+            raise CoordKitError(
+                "LOCAL_CLAUDE_FORBIDDEN",
+                (
+                    f"Gate b hard ban: local executor {exec_name!r} identifies as claude "
+                    f"({binary_path!r})"
+                ),
+                detail={"executor": exec_name, "kind": kind, "binary_path": binary_path},
+            )
+        executors_out[exec_name] = ExecutorBinding(
+            name=exec_name,
+            kind=kind,
+            binary_path=binary_path,
+        )
+
+    # Gate b cross-assertion against D3 seed channels if supplied
+    if seed_channels is not None:
+        assert_seed_no_local_claude(seed_channels)
+
+    return HostsConfig(
+        schema_version=sv,
+        hosts=hosts_out,
+        executors=executors_out,
+        source_path=source_path,
+    )
+
+
+def parse_coord_hosts_toml(
+    toml_text: str,
+    *,
+    source_path: str | None = None,
+    seed_fields: frozenset[str] = D3_SEED_FIELD_NAMES,
+    seed_host_domain: frozenset[str] = DEFAULT_SEED_HOST_DOMAIN,
+    seed_channels: Iterable[Mapping[str, Any]] | None = None,
+) -> HostsConfig:
+    """Parse TOML text with stdlib tomllib and run all coord-hosts validations."""
+    try:
+        doc = tomllib.loads(toml_text)
+    except tomllib.TOMLDecodeError as exc:
+        raise CoordKitError(
+            "HOSTS_CONFIG_INVALID",
+            f"failed to parse coord-hosts.toml: {exc}",
+            detail={"source_path": source_path},
+        ) from exc
+    return validate_coord_hosts_doc(
+        doc,
+        source_path=source_path,
+        seed_fields=seed_fields,
+        seed_host_domain=seed_host_domain,
+        seed_channels=seed_channels,
+    )
+
+
+def reject_credential_paths(paths: Mapping[str, Path | str | None]) -> None:
+    """Refuse credential paths purely by name/location before any file is opened or read."""
+    for label, raw in paths.items():
+        if raw is None or not str(raw).strip():
+            continue
+        if is_credential_path(raw):
+            raise CoordKitError(
+                "CREDENTIAL_ACCESS_FORBIDDEN",
+                f"{label} points to a credential file and is refused before any read: {raw}",
+                detail={"label": label, "path": str(raw)},
+            )
+
+
+def legacy_yaml_candidates(
+    hosts_path: Path,
+    *,
+    legacy_yaml_path: Path | str | None = None,
+    default_paths: Iterable[Path | str] | None = None,
+) -> list[Path]:
+    """Build dual-file detection candidates: sibling + configured defaults (+ explicit)."""
+    out: list[Path] = [hosts_path.parent / LEGACY_MODELS_YAML_FILENAME]
+    for extra in (
+        DEFAULT_LEGACY_MODELS_YAML_PATHS if default_paths is None else tuple(default_paths)
+    ):
+        p = Path(extra)
+        if p not in out:
+            out.append(p)
+    if legacy_yaml_path is not None:
+        p_leg = Path(legacy_yaml_path)
+        if p_leg not in out:
+            out.append(p_leg)
+    return out
+
+
+def check_dual_file_coexistence(
+    hosts_path: Path,
+    *,
+    legacy_yaml_path: Path | str | None = None,
+    default_paths: Iterable[Path | str] | None = None,
+) -> list[str]:
+    """Reject loading if legacy `coord-models.yaml` coexists with `coord-hosts.toml`.
+
+    Presence is detected with `lstat` only (never read). Any lstat failure other than "not found"
+    is fail-closed. Returns the candidate list that was checked.
+    """
+    candidates = legacy_yaml_candidates(
+        hosts_path, legacy_yaml_path=legacy_yaml_path, default_paths=default_paths
+    )
+    for cand in candidates:
+        try:
+            os.lstat(cand)
+        except FileNotFoundError:
+            continue
+        except NotADirectoryError:
+            continue
+        except OSError as exc:
+            raise CoordKitError(
+                "HOSTS_DUAL_FILE_COEXISTENCE",
+                f"cannot prove legacy {cand} absent ({exc}); dual-file check fails closed",
+                detail={
+                    "hosts_path": str(hosts_path),
+                    "legacy_yaml_path": str(cand),
+                    "reason": "lstat_failed",
+                },
+            ) from exc
+        raise CoordKitError(
+            "HOSTS_DUAL_FILE_COEXISTENCE",
+            (
+                f"dual-file coexistence rejected: legacy {cand} exists alongside {hosts_path}; "
+                "complete cutover and retire coord-models.yaml (zero dual-path)"
+            ),
+            detail={"hosts_path": str(hosts_path), "legacy_yaml_path": str(cand)},
+        )
+    return [str(c) for c in candidates]
+
+
+def load_coord_hosts(
+    hosts_path: Path | str | None = None,
+    *,
+    legacy_yaml_path: Path | str | None = None,
+    seed_fields: frozenset[str] = D3_SEED_FIELD_NAMES,
+    seed_host_domain: frozenset[str] = DEFAULT_SEED_HOST_DOMAIN,
+    seed_channels: Iterable[Mapping[str, Any]] | None = None,
+) -> HostsConfig:
+    """Load and validate `coord-hosts.toml`.
+
+    Enforces credential refusal -> symlink defense -> dual-file rejection -> verified read.
+    """
+    p = Path(hosts_path) if hosts_path is not None else DEFAULT_HOSTS_PATH
+    reject_credential_paths({"--hosts-file": p, "--legacy-yaml-path": legacy_yaml_path})
+    try:
+        checked = _call_checkout(checkout.check_no_links_in_path, p, must_exist=True)
+    except FileNotFoundError as exc:
+        raise CoordKitError(
+            "FILE_NOT_FOUND",
+            f"coord-hosts.toml not found: {p}",
+            detail={"path": str(p)},
+        ) from exc
+
+    check_dual_file_coexistence(checked, legacy_yaml_path=legacy_yaml_path)
+
+    try:
+        raw = _call_checkout(checkout.read_file_bytes_verified, checked)
+    except FileNotFoundError as exc:
+        raise CoordKitError("FILE_NOT_FOUND", f"coord-hosts.toml not found: {checked}") from exc
+    except OSError as exc:
+        raise CoordKitError("OS_ERROR", f"failed to read {checked}: {exc}") from exc
+
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CoordKitError("ENCODING_INVALID", f"{checked} is not valid UTF-8: {exc}") from exc
+
+    return parse_coord_hosts_toml(
+        text,
+        source_path=str(checked),
+        seed_fields=seed_fields,
+        seed_host_domain=seed_host_domain,
+        seed_channels=seed_channels,
+    )
+
+
+def _toml_quote(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def migrate_legacy_models_yaml_to_hosts_toml(
+    legacy_yaml_text: str,
+    *,
+    local_python: str = _DEFAULT_LOCAL_PYTHON,
+    local_scp: str = _DEFAULT_LOCAL_SCP,
+    box_python: str = "/usr/bin/python3",
+    box_ssh_alias: str | None = None,
+    orca_binary: str = "orca",
+    ssh_binary: str = _DEFAULT_SSH_BINARY,
+    local_cli_binary: str = "codex",
+) -> tuple[str, HostsConfig, dict[str, Any]]:
+    """Split-migrate legacy `coord-models.yaml` into `coord-hosts.toml`.
+
+    Pure standard library (ZERO PyYAML). Extracts only machine bindings (SSH alias hint if present,
+    plus host/executor paths); drops all roles, priorities, models, effort, overrides, and comments
+    (which belong to the in-repo `coord-models` seed). Validates output through
+    `parse_coord_hosts_toml`.
+    """
+    if not isinstance(legacy_yaml_text, str):
+        raise CoordKitError("INVALID_INPUT", "legacy_yaml_text must be a string")
+
+    # Detect dropped legacy strategy sections & keys for audit summary (never migrated!).
+    dropped_sections: list[str] = []
+    detected_ssh_alias = box_ssh_alias
+    for raw_line in legacy_yaml_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        # Top-level YAML section headers
+        if not raw_line.startswith((" ", "\t", "-")) and ":" in stripped:
+            sec = stripped.split(":", 1)[0].strip()
+            if sec in FORBIDDEN_POLICY_KEYS and sec not in dropped_sections:
+                dropped_sections.append(sec)
+        # Extract explicit `ssh_alias:` or `--environment <alias>` hint ONLY if
+        # box_ssh_alias was not supplied.
+        if detected_ssh_alias is None:
+            m_alias = re.match(
+                r"^\s*ssh_alias\s*:\s*[\"']?([A-Za-z0-9][A-Za-z0-9._-]{0,63})[\"']?",
+                raw_line,
+            )
+            if m_alias:
+                detected_ssh_alias = m_alias.group(1)
+            else:
+                m_env = re.search(
+                    r"--environment\s+([A-Za-z0-9][A-Za-z0-9._-]{0,63})", raw_line
+                )
+                if m_env and m_env.group(1) != "local":
+                    detected_ssh_alias = m_env.group(1)
+
+    if detected_ssh_alias is None:
+        detected_ssh_alias = _DEFAULT_BOX_SSH_ALIAS
+    if detected_ssh_alias is None:
+        raise CoordKitError(
+            "HOSTS_CONFIG_INVALID",
+            (
+                "box_ssh_alias must be supplied when legacy YAML does not "
+                "specify ssh_alias or --environment"
+            ),
+            detail={"host_id": "box", "field": "ssh_alias"},
+        )
+
+    toml_lines = [
+        "# Generated by coord-kit split migration.",
+        "# Machine bindings only.",
+        "",
+        f"schema_version = {SUPPORTED_SCHEMA_VERSION}",
+        "",
+        "[hosts.local]",
+        f"python_path = {_toml_quote(local_python)}",
+        f"scp_path = {_toml_quote(local_scp)}",
+        "",
+        "[hosts.box]",
+        f"python_path = {_toml_quote(box_python)}",
+        f"ssh_alias = {_toml_quote(detected_ssh_alias)}",
+        "",
+        "[executors.orca_agent]",
+        'kind = "orca_agent"',
+        f"binary_path = {_toml_quote(orca_binary)}",
+        "",
+        "[executors.box_ssh]",
+        'kind = "box_ssh"',
+        f"binary_path = {_toml_quote(ssh_binary)}",
+        "",
+        "[executors.local_cli]",
+        'kind = "local_cli"',
+        f"binary_path = {_toml_quote(local_cli_binary)}",
+        "",
+    ]
+    toml_text = "\n".join(toml_lines)
+    parsed = parse_coord_hosts_toml(toml_text, source_path="<migrated>")
+    summary = {
+        "schema_version": parsed.schema_version,
+        "dropped_policy_sections": dropped_sections,
+        "migrated_hosts": sorted(parsed.hosts.keys()),
+        "migrated_executors": sorted(parsed.executors.keys()),
+        "box_ssh_alias": detected_ssh_alias,
+    }
+    return toml_text, parsed, summary
+
+
+#: Physical-retirement receipt schema for retiring legacy out-of-repo
+#: `coord-models.yaml` in the same batch as the TOML cutover.
+LEGACY_RETIRE_RECEIPT_SCHEMA = "coord-kit/legacy-yaml-retirement@1"
+
+
+def _enclosing_repo_root(path: Path) -> Path | None:
+    """Repository checkout containing `path` (running checkout or any ancestor with `.git`)."""
+    running = Path(__file__).resolve().parents[3]
+    if checkout.is_path_inside(path, running):
+        return running
+    real = Path(os.path.realpath(str(path)))
+    for anc in (real, *real.parents):
+        if os.path.lexists(anc / ".git"):
+            return anc
+    return None
+
+
+def retire_legacy_models_yaml(
+    legacy_yaml_path: Path | str,
+    *,
+    hosts_path: Path | str | None = None,
+    backup_root: Path | str,
+    now_iso: str,
+) -> dict[str, Any]:
+    """Physically retire legacy `coord-models.yaml` in the same batch as cutover, with evidence.
+
+    Order (fail-closed, original untouched until the verified backup exists):
+    (1) credential paths refused by name; (2) the legacy file is a link-free regular
+    `coord-models.yaml`; (3) `coord-hosts.toml` parses as a valid cutover target (the
+    backup root is refused inside any repository checkout before that); (4) the split
+    migration of the legacy content yields the same box SSH alias as the TOML (bindings
+    demonstrably migrated); (5) exclusive backup outside the legacy directory plus hash
+    re-verify; (6) unlink plus lstat-proven absence; (7) the default dual-file check is
+    clear; (8) an exclusive JSON receipt (content hashes, never content) lands next to
+    the backup.
+    """
+    legacy = Path(legacy_yaml_path)
+    hp = Path(hosts_path) if hosts_path is not None else DEFAULT_HOSTS_PATH
+    broot = Path(backup_root)
+    reject_credential_paths({"--legacy-yaml": legacy, "--hosts-file": hp, "--backup-dir": broot})
+    if legacy.name != LEGACY_MODELS_YAML_FILENAME:
+        raise CoordKitError(
+            "LEGACY_RETIRE_REFUSED",
+            f"only {LEGACY_MODELS_YAML_FILENAME} can be retired here: {legacy}",
+            detail={"legacy_yaml_path": str(legacy), "reason": "not_legacy_models_yaml"},
+        )
+    if not broot.is_absolute():
+        raise CoordKitError(
+            "LEGACY_RETIRE_REFUSED",
+            f"--backup-dir must be absolute: {broot}",
+            detail={"reason": "backup_dir_not_absolute"},
+        )
+    enclosing = _enclosing_repo_root(broot)
+    if enclosing is not None:
+        raise CoordKitError(
+            "LEGACY_RETIRE_REFUSED",
+            f"--backup-dir must be outside any repository checkout: {broot} is inside {enclosing}",
+            detail={
+                "reason": "backup_inside_repo",
+                "backup_dir": str(broot),
+                "repo_root": str(enclosing),
+            },
+        )
+    try:
+        legacy_checked = _call_checkout(checkout.check_no_links_in_path, legacy, must_exist=True)
+    except FileNotFoundError as exc:
+        raise CoordKitError(
+            "LEGACY_RETIRE_REFUSED",
+            f"legacy file not found (already retired?): {legacy}",
+            detail={"legacy_yaml_path": str(legacy), "reason": "legacy_absent"},
+        ) from exc
+    st = _call_checkout(checkout.check_lstat_no_link, legacy_checked, allow_missing=False)
+    if st is None or not stat.S_ISREG(st.st_mode):
+        raise CoordKitError(
+            "LEGACY_RETIRE_REFUSED",
+            f"legacy path is not a regular file: {legacy_checked}",
+            detail={"reason": "legacy_not_regular"},
+        )
+    if checkout.is_path_inside(broot, legacy_checked.parent):
+        raise CoordKitError(
+            "LEGACY_RETIRE_REFUSED",
+            "backup must live outside the legacy file's directory",
+            detail={"reason": "backup_inside_legacy_dir", "backup_dir": str(broot)},
+        )
+
+    hosts_checked = _call_checkout(checkout.check_no_links_in_path, hp, must_exist=True)
+    hosts_raw = _call_checkout(checkout.read_file_bytes_verified, hosts_checked)
+    try:
+        cfg = parse_coord_hosts_toml(hosts_raw.decode("utf-8"), source_path=str(hosts_checked))
+    except UnicodeDecodeError as exc:
+        raise CoordKitError(
+            "ENCODING_INVALID", f"{hosts_checked} is not valid UTF-8: {exc}"
+        ) from exc
+
+    legacy_raw = _call_checkout(checkout.read_file_bytes_verified, legacy_checked)
+    try:
+        legacy_text = legacy_raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CoordKitError(
+            "ENCODING_INVALID", f"{legacy_checked} is not valid UTF-8: {exc}"
+        ) from exc
+    _toml, _parsed, summary = migrate_legacy_models_yaml_to_hosts_toml(legacy_text)
+    box = cfg.hosts.get("box")
+    if box is None or box.ssh_alias != summary["box_ssh_alias"]:
+        raise CoordKitError(
+            "LEGACY_RETIRE_REFUSED",
+            (
+                "coord-hosts.toml box ssh_alias does not match the legacy file's migrated "
+                "alias; finish the cutover first"
+            ),
+            detail={
+                "reason": "bindings_not_migrated",
+                "toml_alias": None if box is None else box.ssh_alias,
+                "legacy_alias": summary["box_ssh_alias"],
+            },
+        )
+
+    legacy_sha = hashlib.sha256(legacy_raw).hexdigest()
+    stamp = re.sub(r"[^0-9A-Za-z]", "", now_iso)
+    bdir = _call_checkout(
+        checkout.check_no_links_in_path,
+        broot / f"coord-kit-legacy-yaml-retire-{stamp}",
+        must_exist=False,
+    )
+    bdir.mkdir(parents=True, exist_ok=False)
+    backup_file = bdir / (LEGACY_MODELS_YAML_FILENAME + ".retired")
+    _call_checkout(checkout.write_file_exclusive_synced, backup_file, legacy_raw)
+    backup_sha = hashlib.sha256(
+        _call_checkout(checkout.read_file_bytes_verified, backup_file)
+    ).hexdigest()
+    if backup_sha != legacy_sha:
+        raise CoordKitError(
+            "LEGACY_RETIRE_REFUSED",
+            "backup hash mismatch; original left in place",
+            detail={"reason": "backup_hash_mismatch"},
+        )
+
+    os.unlink(legacy_checked)
+    try:
+        os.lstat(legacy_checked)
+    except FileNotFoundError:
+        absent_after = True
+    else:
+        absent_after = False
+    if not absent_after:
+        raise CoordKitError(
+            "LEGACY_RETIRE_REFUSED",
+            f"legacy file still present after unlink: {legacy_checked}",
+            detail={"reason": "still_present"},
+        )
+    checked_candidates = check_dual_file_coexistence(hosts_checked, legacy_yaml_path=legacy_checked)
+
+    receipt = {
+        "schema": LEGACY_RETIRE_RECEIPT_SCHEMA,
+        "retired_at": now_iso,
+        "legacy_path": str(legacy_checked),
+        "legacy_sha256": legacy_sha,
+        "legacy_size_bytes": len(legacy_raw),
+        "backup_path": str(backup_file),
+        "backup_sha256": backup_sha,
+        "hosts_path": str(hosts_checked),
+        "hosts_sha256": hashlib.sha256(hosts_raw).hexdigest(),
+        "migration_summary": summary,
+        "legacy_absent_after": absent_after,
+        "dual_file_check": {"status": "clear", "candidates": checked_candidates},
+    }
+    receipt_path = bdir / "retirement-receipt.json"
+    _call_checkout(
+        checkout.write_file_exclusive_synced,
+        receipt_path,
+        json.dumps(receipt, ensure_ascii=False, indent=2).encode("utf-8"),
+    )
+    return {**receipt, "receipt_path": str(receipt_path)}

@@ -12,6 +12,12 @@ Commands:
                                       engine lease (S4)
     esivo gate precheck ...           controlled PR precheck that
                                       pushes nothing (S4)
+    esivo line open|list|set-status|close
+                                      line lifecycle over the v8
+                                      ledger (prep -> in_flight ->
+                                      closed; close requires the
+                                      verdict original document and
+                                      merge evidence)
 
 Exit codes: 0 on success; 2 on operational error (a stable ``E-...``
 code is printed to stderr). Argparse usage errors also exit 2, which
@@ -40,6 +46,7 @@ from esivo.errors import EsivoError
 from esivo.gates import lease as lease_mod
 from esivo.gates import precheck as precheck_mod
 from esivo.ledger import db as ledger_db
+from esivo.lines import lifecycle as line_mod
 from esivo.workspace.binding import (
     BindingIdentityConflictError,
     BindingNotSameRepoError,
@@ -226,6 +233,102 @@ def build_parser() -> argparse.ArgumentParser:
     )
     precheck_parser.set_defaults(func=_cmd_gate_precheck)
 
+    line_parser = subparsers.add_parser(
+        "line", help="line lifecycle (prep -> in_flight -> closed)")
+    line_subparsers = line_parser.add_subparsers(
+        dest="line_command", required=True)
+
+    line_open_parser = line_subparsers.add_parser(
+        "open", help="create a line row (status prep)")
+    line_open_parser.add_argument(
+        "--line", metavar="ID", required=True,
+        help="line id slug (lowercase alnum + dashes)",
+    )
+    line_open_parser.add_argument(
+        "--kind", metavar="KIND", required=True,
+        choices=line_mod.LINE_KINDS,
+        help="line kind (%s)" % "|".join(line_mod.LINE_KINDS),
+    )
+    line_open_parser.add_argument(
+        "--name", metavar="NAME", default=None,
+        help="optional display title; surrounding whitespace is "
+             "stripped and an empty result stays unset (the row "
+             "stores the stripped text, list shows '-' when unset; "
+             "the line id is NOT used as a fallback)",
+    )
+    line_open_parser.add_argument(
+        "--branch", metavar="BRANCH", default=None,
+        help="optional feature branch name",
+    )
+    line_open_parser.add_argument(
+        "--baseline-sha", metavar="SHA", default=None,
+        help="optional baseline commit SHA (40 lowercase hex)",
+    )
+    line_open_parser.add_argument(
+        "--db", metavar="PATH", default=None,
+        help="ledger database path (default: $ESIVO_DB, else "
+             "<user-data dir>/%s)" % DEFAULT_LEDGER_FILENAME,
+    )
+    line_open_parser.set_defaults(func=_cmd_line_open)
+
+    line_list_parser = line_subparsers.add_parser(
+        "list", help="list line rows")
+    line_list_parser.add_argument(
+        "--status", metavar="STATUS", default=None,
+        choices=line_mod.LINE_STATUSES,
+        help="filter by status (%s)" % "|".join(line_mod.LINE_STATUSES),
+    )
+    line_list_parser.add_argument(
+        "--json", action="store_true",
+        help="emit machine-readable JSON rows",
+    )
+    line_list_parser.add_argument(
+        "--db", metavar="PATH", default=None,
+        help="ledger database path (default: $ESIVO_DB, else "
+             "<user-data dir>/%s)" % DEFAULT_LEDGER_FILENAME,
+    )
+    line_list_parser.set_defaults(func=_cmd_line_list)
+
+    line_set_status_parser = line_subparsers.add_parser(
+        "set-status",
+        help="prep -> in_flight (the one legal transition)")
+    line_set_status_parser.add_argument(
+        "--line", metavar="ID", required=True,
+        help="line id slug",
+    )
+    line_set_status_parser.add_argument(
+        "--status", metavar="STATUS", default="in_flight",
+        choices=("in_flight", "closed"),
+        help="target status; only in_flight is legal from prep - "
+             "'closed' is refused by the state machine (use 'esivo "
+             "line close' with verdict + merge evidence)",
+    )
+    line_set_status_parser.add_argument(
+        "--db", metavar="PATH", default=None,
+        help="ledger database path (default: $ESIVO_DB, else "
+             "<user-data dir>/%s)" % DEFAULT_LEDGER_FILENAME,
+    )
+    line_set_status_parser.set_defaults(func=_cmd_line_set_status)
+
+    line_close_parser = line_subparsers.add_parser(
+        "close",
+        help="close an in_flight line with verdict + merge evidence")
+    line_close_parser.add_argument(
+        "--line", metavar="ID", required=True,
+        help="line id slug",
+    )
+    line_close_parser.add_argument(
+        "--verdict-file", metavar="PATH", required=True,
+        help="verdict original document: first line "
+             "'REVIEWED_SHA: <40-hex>', last line 'VERDICT: APPROVED'",
+    )
+    line_close_parser.add_argument(
+        "--db", metavar="PATH", default=None,
+        help="ledger database path (default: $ESIVO_DB, else "
+             "<user-data dir>/%s)" % DEFAULT_LEDGER_FILENAME,
+    )
+    line_close_parser.set_defaults(func=_cmd_line_close)
+
     return parser
 
 
@@ -347,8 +450,8 @@ def _cmd_project_bind(args: argparse.Namespace) -> int:
                         "identity_error"):
                 value = payload.get(key)
                 if value is not None:
-                    display = str(value).lower() if isinstance(value, bool) else value
-                    print(f"{key}: {display}")
+                    print(f"{key}: {str(value).lower()
+                                 if isinstance(value, bool) else value}")
         return 0
 
     declared_url = args.declared_url
@@ -360,11 +463,11 @@ def _cmd_project_bind(args: argparse.Namespace) -> int:
             "--declared-url is required for bind (or declare [project] "
             "url in esivo.toml)")
     branch = args.default_branch
+    # No silent normalization (S1): the value is passed to the
+    # library verbatim; padded spellings are rejected there
+    # (E-BIND-BRANCH-FORM) rather than trimmed into a different name.
     if not branch:
         parser.error("--default-branch is required for bind")
-    branch = branch.strip()
-    if not branch:
-        parser.error("--default-branch must be a non-empty string")
 
     # --- S3/R4: declared URL form rule --------------------------------
     form_bad, form_evidence = check_url_form(declared_url)
@@ -503,6 +606,109 @@ def _cmd_gate_precheck(args: argparse.Namespace) -> int:
         remote=args.remote,
         simulated=args.simulated,
     )
+    print(json.dumps(receipt, indent=2, sort_keys=True))
+    return 0
+
+
+def _line_arg(value: str) -> str:
+    """Normalize the --line argument (S03 strip alignment).
+
+    The line id is stripped EXACTLY the same way on every line
+    subcommand: ``open`` strips at the library layer, so close and
+    set-status strip too - otherwise ``--line 'foo '`` opens as
+    ``foo`` but later commands would refuse it as unknown. No other
+    normalization happens (the slug grammar still rejects anything
+    beyond surrounding whitespace).
+    """
+    return (value or "").strip()
+
+
+def _cmd_line_open(args: argparse.Namespace) -> int:
+    conn = ledger_db.open_ledger(_resolve_db_path(args.db))
+    try:
+        row = line_mod.open_line(
+            conn,
+            line_id=_line_arg(args.line),
+            kind=args.kind,
+            title=args.name,
+            branch=args.branch,
+            baseline_sha=args.baseline_sha,
+        )
+    finally:
+        conn.close()
+    print(json.dumps({
+        "outcome": "opened",
+        "line": row["name"],
+        "kind": row["kind"],
+        "status": row["status"],
+        "title": row["title"],
+        "branch": row["branch"],
+        "baseline_sha": row["baseline_sha"],
+        "opened_at": row["opened_at"],
+        "cr_count": row["cr_count"],
+    }, indent=2, sort_keys=True))
+    return 0
+
+
+def _cmd_line_list(args: argparse.Namespace) -> int:
+    conn = ledger_db.open_ledger(_resolve_db_path(args.db))
+    try:
+        rows = line_mod.list_lines(conn, status=args.status)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(rows, indent=2, sort_keys=True))
+        return 0
+    if not rows:
+        print("(no lines)")
+        return 0
+    for row in rows:
+        print(
+            f"line: {row['name']} kind: {row['kind']} "
+            f"status: {row['status']}")
+        print(
+            f"  branch: {row['branch'] or '-'} "
+            f"baseline: {row['baseline_sha'] or '-'} "
+            f"title: {row['title'] or '-'}")
+        print(
+            f"  opened: {row['opened_at']} "
+            f"closed: {row['closed_at'] or '-'} "
+            f"cr_count: {row['cr_count']} "
+            f"verdict_digest: {row['verdict_digest'] or '-'}")
+    return 0
+
+
+def _cmd_line_set_status(args: argparse.Namespace) -> int:
+    conn = ledger_db.open_ledger(_resolve_db_path(args.db))
+    try:
+        row = line_mod.set_line_status(conn, _line_arg(args.line),
+                                       args.status)
+    finally:
+        conn.close()
+    print(json.dumps({
+        "line": row["name"],
+        "status": row["status"],
+    }, indent=2, sort_keys=True))
+    return 0
+
+
+def _cmd_line_close(args: argparse.Namespace) -> int:
+    binding = load_binding(default_store_path())
+    if binding is None:
+        raise NotBoundError(
+            "line close requires a trusted project binding to resolve "
+            "the default branch; run 'esivo project bind' first")
+    conn = ledger_db.open_ledger(_resolve_db_path(args.db))
+    try:
+        receipt = line_mod.close_line(
+            conn,
+            line_id=_line_arg(args.line),
+            verdict_path=args.verdict_file,
+            binding=binding,
+            work_dir=os.getcwd(),
+        )
+    finally:
+        conn.close()
     print(json.dumps(receipt, indent=2, sort_keys=True))
     return 0
 

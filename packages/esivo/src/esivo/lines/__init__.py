@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Esivo lines: controlled work-line management (skeleton).
+"""Esivo lines: controlled work-line management.
 
-Wave 1 is an informative skeleton only. Line lifecycle behavior
-(open, precheck, review, close) backed by the ``lines`` ledger table
-arrives in a later wave (spec section 8.1).
+``lifecycle.py`` implements the v1 line lifecycle over the v8 ledger
+``lines`` table: open (slug id, closed kind set, duplicate refusal),
+list, the single prep -> in_flight transition, and evidence-bearing
+close (byte-for-byte verdict original document + merge-base ancestry
+against the default branch).
 """

@@ -23,20 +23,32 @@ CREATE TABLE meta (
 );
 
 -- Controlled work lines (one row per line under management).
+-- Lifecycle (v1 manual runtime): prep -> in_flight -> closed; every
+-- other transition is refused (lines/lifecycle.py). The name column
+-- carries the line slug (unique, lowercase alnum + dashes); title is
+-- the optional display name. verdict_digest is the SHA-256 of the
+-- verdict original document pinned at close time; cr_count counts
+-- attached change requests (0 until the harvest wave writes it).
 CREATE TABLE lines (
-    id           INTEGER PRIMARY KEY,
-    name         TEXT NOT NULL UNIQUE,
-    kind         TEXT NOT NULL
-                 CHECK (kind IN ('feature', 'fix', 'spec', 'review', 'ops')),
-    status       TEXT NOT NULL DEFAULT 'open'
-                 CHECK (status IN ('open', 'in_review', 'done', 'cancelled')),
-    branch       TEXT,
-    baseline_sha TEXT,
-    owner        TEXT,
-    opened_at    TEXT NOT NULL
-                 DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-    closed_at    TEXT,
-    CHECK ((status IN ('done', 'cancelled')) = (closed_at IS NOT NULL))
+    id             INTEGER PRIMARY KEY,
+    name           TEXT NOT NULL UNIQUE,
+    kind           TEXT NOT NULL
+                   CHECK (kind IN ('impl', 'spec', 'review', 'migration',
+                                   'plan')),
+    status         TEXT NOT NULL DEFAULT 'prep'
+                   CHECK (status IN ('prep', 'in_flight', 'closed')),
+    branch         TEXT,
+    baseline_sha   TEXT,
+    title          TEXT,
+    -- owner: reserved for the harvest wave (currently has no writer;
+    -- carried since schema v8 draft, intentionally kept).
+    owner          TEXT,
+    cr_count       INTEGER NOT NULL DEFAULT 0 CHECK (cr_count >= 0),
+    verdict_digest TEXT,
+    opened_at      TEXT NOT NULL
+                   DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    closed_at      TEXT,
+    CHECK ((status = 'closed') = (closed_at IS NOT NULL))
 );
 
 -- Long-running operations with dedup support (dedup_key is optional

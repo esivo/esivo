@@ -143,6 +143,67 @@ class NotBoundError(BindingError):
     code = "E-NOT-BOUND"
 
 
+class BindingBranchFormError(BindingError):
+    """The default branch value fails the branch form rule
+    (``E-BIND-BRANCH-FORM``).
+
+    Library-depth validation via :func:`is_safe_branch_name`. The CLI
+    layer already blocks malformed values for its own paths; this
+    guard protects direct library callers.
+    """
+
+    code = "E-BIND-BRANCH-FORM"
+
+
+def is_safe_branch_name(name: object) -> bool:
+    """Strict branch-literal grammar for stored branch values.
+
+    Deliberately stricter than git-check-ref-format: in addition to
+    git's own ref rules this rejects every ``@`` and every ``{``/``}``
+    (so reflog expressions like ``main@{1}`` can never hide in a
+    stored branch value - they would otherwise be accepted by git as
+    revision expressions), plus option-like leading dashes and
+    reserved dot/lock spellings. Allowed shapes: ordinary branch
+    names with internal ``/``, ``-``, ``_`` and ``.`` (never leading
+    or trailing), e.g. ``main``, ``feat/gate``, ``wt.branch-x``.
+
+    This is the single grammar used by the bind-time validation, the
+    branch-existence probe, and the line-close merge evidence probe,
+    so a value that passed bind cannot be re-interpreted as anything
+    other than a branch literal later.
+    """
+    if not isinstance(name, str):
+        return False
+    value = name
+    if (
+        not value
+        or value.startswith("-")
+        or value.endswith("-")
+        or value.startswith(".")
+        or value.startswith("/")
+        or value.endswith(".")
+        or value.endswith("/")
+        or value.endswith(".lock")
+        or ".lock/" in value
+        or value.startswith("refs/")
+        or ".." in value
+        or "/." in value
+        or "//" in value
+        # leading/trailing whitespace is REJECTED, never silently
+        # normalized (S1)
+        or value != value.strip()
+    ):
+        return False
+    for ch in value:
+        if ch.isspace() or ord(ch) < 32 or ord(ch) == 127:
+            return False
+        # '@' and braces block reflog/revision expressions entirely;
+        # the rest are git's forbidden ref characters.
+        if ch in "@{}~^:?*[]\\":
+            return False
+    return True
+
+
 @dataclass(frozen=True)
 class Binding:
     """One trusted binding record as persisted in the store.
@@ -298,11 +359,21 @@ def bind(
     """
     normalized = normalize_https_url(declared_https_url)
     identity = canonical_identity.strip()
-    branch = default_branch.strip()
+    # No silent normalization (S1): the branch value is validated
+    # verbatim - padded or malformed spellings refuse instead of
+    # being trimmed into a different name.
+    branch = default_branch
     if not identity:
         raise ValueError("canonical_identity must be a non-empty string")
     if not branch:
         raise ValueError("default_branch must be a non-empty string")
+    # Branch form rule (library depth; single shared grammar, see
+    # is_safe_branch_name). A leading dash would read as an option
+    # flag; '@'/braces would enable revision expressions like
+    # main@{1}; the refs/ prefix and dot/lock spellings are reserved.
+    if not is_safe_branch_name(branch):
+        raise BindingBranchFormError(
+            f"default_branch fails the branch form rule: {branch!r}")
 
     existing = load_binding(store_path)
     presented = Binding(
