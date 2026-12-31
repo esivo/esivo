@@ -347,8 +347,8 @@ def _cmd_project_bind(args: argparse.Namespace) -> int:
                         "identity_error"):
                 value = payload.get(key)
                 if value is not None:
-                    print(f"{key}: {str(value).lower()
-                                 if isinstance(value, bool) else value}")
+                    display = str(value).lower() if isinstance(value, bool) else value
+                    print(f"{key}: {display}")
         return 0
 
     declared_url = args.declared_url
