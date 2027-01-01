@@ -7,12 +7,13 @@ standard library ``tomllib`` only (no PyYAML dependency):
 - Whitelist fields are strictly limited to ``schema_version``, ``hosts``
   (``python_path`` / ``ssh_alias`` / ``scp_path``), ``executors``
   (``kind`` in ``{orca_agent, remote_ssh, local_cli}``, ``binary_path``), and
-  optional ``channels`` (``launch_modes`` / ``fallback_modes``). Omitting a
-  channel or ``[hosts.remote]`` disables those launches by default.
+  optional ``channels`` (``launch_modes`` / ``fallback_modes`` /
+  ``launch_command`` / ``worker_agent``). Omitting a channel or
+  ``[hosts.remote]`` disables those launches by default.
 - Rejects missing ``schema_version``, legacy policy keys, dual-file
   coexistence with ``coord-models.yaml``, ``t3_fixture`` in production
   executors, two-source key overlap with the in-repo seed field set,
-  ``local x claude`` (Gate b), and any ``push`` executor (Gate h).
+  configured forbidden local executors, and any ``push`` executor (Gate h).
 - Credential reads are explicitly stubbed and refused: secret values are
   never read, stored in a database, or logged.
 """
@@ -46,6 +47,7 @@ DEFAULT_LEGACY_MODELS_YAML_PATHS: tuple[str, ...] = ()
 _DEFAULT_LOCAL_PYTHON: str = "python3"
 _DEFAULT_LOCAL_SCP: str = "scp"
 _DEFAULT_SSH_BINARY: str = "ssh"
+_DEFAULT_LOCAL_CLI_BINARY: str = "agent-cli"
 # No hardcoded fallback SSH alias; callers must pass remote_ssh_alias or
 # declare ssh_alias / --environment inside the legacy YAML being migrated.
 _DEFAULT_REMOTE_SSH_ALIAS: str | None = None
@@ -53,7 +55,9 @@ _DEFAULT_REMOTE_SSH_ALIAS: str | None = None
 ALLOWED_TOP_LEVEL_KEYS = frozenset(("schema_version", "hosts", "executors", "channels"))
 ALLOWED_HOST_LEAF_KEYS = frozenset(("python_path", "ssh_alias", "scp_path"))
 ALLOWED_EXECUTOR_LEAF_KEYS = frozenset(("kind", "binary_path"))
-ALLOWED_CHANNEL_LEAF_KEYS = frozenset(("launch_modes", "fallback_modes"))
+ALLOWED_CHANNEL_LEAF_KEYS = frozenset(
+    ("launch_modes", "fallback_modes", "launch_command", "worker_agent")
+)
 ALLOWED_EXECUTOR_KINDS = frozenset(("orca_agent", "remote_ssh", "local_cli"))
 FORBIDDEN_EXECUTOR_KINDS = frozenset(("t3_fixture",))
 
@@ -136,7 +140,6 @@ CREDENTIAL_BASENAMES = frozenset(
 
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SSH_ALIAS_RE = _SAFE_TOKEN_RE
-_CLAUDE_STEM_RE = re.compile(r"(?:^|[-_.])claude(?:$|[-_.])", re.IGNORECASE)
 _PUSH_TOKEN_RE = re.compile(r"(?:^|[\s/\\_-])push(?:$|[\s/\\._-])", re.IGNORECASE)
 _BINARY_SUFFIXES = (".exe", ".cmd", ".bat", ".sh", ".ps1", ".com")
 
@@ -177,17 +180,21 @@ class ExecutorBinding:
 
 @dataclass(frozen=True)
 class ChannelBinding:
-    """Configured launch and fallback modes for one channel."""
+    """Configured launch modes, fallback modes, and launcher bindings for one channel."""
 
     channel_id: str
     launch_modes: tuple[str, ...] = ()
     fallback_modes: tuple[str, ...] = ()
+    launch_command: str | None = None
+    worker_agent: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "channel_id": self.channel_id,
             "launch_modes": list(self.launch_modes),
             "fallback_modes": list(self.fallback_modes),
+            "launch_command": self.launch_command,
+            "worker_agent": self.worker_agent,
         }
 
 
@@ -210,6 +217,16 @@ class HostsConfig:
         """Return configured fallback modes for channel_id, or () if unconfigured."""
         binding = self.channels.get(channel_id)
         return binding.fallback_modes if binding is not None else ()
+
+    def channel_launch_command(self, channel_id: str) -> str | None:
+        """Return configured remote launch_command template for channel_id, or None."""
+        binding = self.channels.get(channel_id)
+        return binding.launch_command if binding is not None else None
+
+    def channel_worker_agent(self, channel_id: str) -> str | None:
+        """Return configured worker_agent token for channel_id, or None."""
+        binding = self.channels.get(channel_id)
+        return binding.worker_agent if binding is not None else None
 
     def has_remote_host(self) -> bool:
         """Return True iff [hosts.remote] is configured with an ssh_alias."""
@@ -254,13 +271,24 @@ def _strip_binary_suffix(name: str) -> str:
     return name
 
 
-def is_claude_binary(binary_path: str) -> bool:
-    """Gate b: identify whether binary_path names a Claude CLI."""
+def _agent_stem_pattern(agent: str) -> re.Pattern[str]:
+    return re.compile(rf"(?:^|[-_.]){re.escape(agent)}(?:$|[-_.])", re.IGNORECASE)
+
+
+def is_forbidden_local_binary(
+    binary_path: str,
+    forbidden_agents: Iterable[str] = (),
+) -> bool:
+    """Identify whether binary_path matches any configured forbidden local agent stem."""
     if not isinstance(binary_path, str) or not binary_path.strip():
         return False
     base = os.path.basename(binary_path.strip().replace("\\", "/"))
     stem = _strip_binary_suffix(base)
-    return _CLAUDE_STEM_RE.search(stem) is not None
+    for agent in forbidden_agents:
+        tok = str(agent).strip()
+        if tok and _agent_stem_pattern(tok).search(stem) is not None:
+            return True
+    return False
 
 
 def is_push_binary(binary_path: str) -> bool:
@@ -277,8 +305,10 @@ def is_credential_path(path: Path | str) -> bool:
     name = p.name.strip().lower()
     if name in CREDENTIAL_BASENAMES:
         return True
+    if name == ".credentials" or name.startswith(".credentials."):
+        return True
     norm = str(p).replace("\\", "/").lower()
-    if "/.claude/.credentials" in norm or "/.codex/auth.json" in norm:
+    if "/.credentials" in norm or norm.endswith("/auth.json"):
         return True
     if "coord-credentials." in name:
         return True
@@ -305,17 +335,23 @@ def read_credential_stub(key_name: str) -> dict[str, Any]:
     )
 
 
-def assert_seed_no_local_claude(seed_channels: Iterable[Mapping[str, Any]]) -> None:
-    """Gate b cross-assertion: reject any D3 seed channel pairing (agent='claude', host='local')."""
+def assert_seed_no_forbidden_local_agent(
+    seed_channels: Iterable[Mapping[str, Any]],
+    forbidden_agents: Iterable[str] = (),
+) -> None:
+    """Reject any D3 seed channel pairing a configured forbidden agent with host='local'."""
+    banned = {str(a).strip().lower() for a in forbidden_agents if str(a).strip()}
+    if not banned:
+        return
     for ch in seed_channels:
         agent = str(ch.get("agent", "")).strip().lower()
         host = str(ch.get("host", "")).strip().lower()
-        if host == "local" and agent == "claude":
+        if host == "local" and agent in banned:
             raise CoordKitError(
-                "LOCAL_CLAUDE_FORBIDDEN",
+                "LOCAL_EXECUTOR_FORBIDDEN",
                 (
-                    "Gate b hard ban: D3 seed contains forbidden "
-                    f"(agent='claude', host='local') entry: {dict(ch)}"
+                    "local executor policy violation: D3 seed contains forbidden "
+                    f"(agent={agent!r}, host='local') entry: {dict(ch)}"
                 ),
                 detail={"agent": agent, "host": host, "channel": ch.get("channel")},
             )
@@ -470,8 +506,9 @@ def validate_coord_hosts_doc(
     seed_fields: frozenset[str] = D3_SEED_FIELD_NAMES,
     seed_host_domain: frozenset[str] = DEFAULT_SEED_HOST_DOMAIN,
     seed_channels: Iterable[Mapping[str, Any]] | None = None,
+    forbidden_local_agents: Iterable[str] = (),
 ) -> HostsConfig:
-    """Validate a parsed TOML mapping against schema whitelist, seed non-overlap, and Gate b/h."""
+    """Validate a parsed TOML mapping against schema whitelist, seed non-overlap, and gates."""
     if not isinstance(doc, Mapping):
         raise CoordKitError("HOSTS_CONFIG_INVALID", "coord-hosts.toml root must be a TOML table")
 
@@ -642,21 +679,25 @@ def validate_coord_hosts_doc(
                 ),
                 detail={"executor": exec_name, "binary_path": binary_path},
             )
-        # Gate b: local x claude hard ban
-        if kind == "local_cli" and is_claude_binary(binary_path):
+        # Policy check: optional forbidden local agent binaries
+        if kind == "local_cli" and is_forbidden_local_binary(
+            binary_path, forbidden_local_agents
+        ):
             raise CoordKitError(
-                "LOCAL_CLAUDE_FORBIDDEN",
+                "LOCAL_EXECUTOR_FORBIDDEN",
                 (
-                    f"Gate b hard ban: local_cli executor {exec_name!r} identifies as claude "
+                    f"local_cli executor {exec_name!r} matches a forbidden local agent "
                     f"({binary_path!r})"
                 ),
                 detail={"executor": exec_name, "kind": kind, "binary_path": binary_path},
             )
-        if "local" in exec_name.lower() and is_claude_binary(binary_path):
+        if "local" in exec_name.lower() and is_forbidden_local_binary(
+            binary_path, forbidden_local_agents
+        ):
             raise CoordKitError(
-                "LOCAL_CLAUDE_FORBIDDEN",
+                "LOCAL_EXECUTOR_FORBIDDEN",
                 (
-                    f"Gate b hard ban: local executor {exec_name!r} identifies as claude "
+                    f"local executor {exec_name!r} matches a forbidden local agent "
                     f"({binary_path!r})"
                 ),
                 detail={"executor": exec_name, "kind": kind, "binary_path": binary_path},
@@ -725,15 +766,57 @@ def validate_coord_hosts_doc(
                         "launch_modes": list(launch_modes),
                     },
                 )
+            raw_launch_cmd = c_tbl.get("launch_command")
+            launch_command: str | None = None
+            if raw_launch_cmd is not None:
+                if (
+                    not isinstance(raw_launch_cmd, str)
+                    or not raw_launch_cmd.strip()
+                    or not raw_launch_cmd.isascii()
+                    or _has_control_chars(raw_launch_cmd)
+                ):
+                    raise CoordKitError(
+                        "HOSTS_CONFIG_INVALID",
+                        (
+                            f"[channels.{channel_id}].launch_command must be a non-empty "
+                            "single-line ASCII string"
+                        ),
+                        detail={"channel_id": channel_id, "field": "launch_command"},
+                    )
+                launch_command = raw_launch_cmd.strip()
+            raw_worker_agent = c_tbl.get("worker_agent")
+            worker_agent: str | None = None
+            if raw_worker_agent is not None:
+                if (
+                    not isinstance(raw_worker_agent, str)
+                    or not raw_worker_agent.isascii()
+                    or _has_control_chars(raw_worker_agent)
+                    or not _SAFE_TOKEN_RE.fullmatch(raw_worker_agent)
+                ):
+                    raise CoordKitError(
+                        "HOSTS_CONFIG_INVALID",
+                        (
+                            f"[channels.{channel_id}].worker_agent contains invalid token "
+                            f"{raw_worker_agent!r} (expected ASCII safe token)"
+                        ),
+                        detail={
+                            "channel_id": channel_id,
+                            "field": "worker_agent",
+                            "worker_agent": raw_worker_agent,
+                        },
+                    )
+                worker_agent = raw_worker_agent
             channels_out[channel_id] = ChannelBinding(
                 channel_id=channel_id,
                 launch_modes=launch_modes,
                 fallback_modes=fallback_modes,
+                launch_command=launch_command,
+                worker_agent=worker_agent,
             )
 
-    # Gate b cross-assertion against D3 seed channels if supplied
+    # Cross-assertion against D3 seed channels if supplied
     if seed_channels is not None:
-        assert_seed_no_local_claude(seed_channels)
+        assert_seed_no_forbidden_local_agent(seed_channels, forbidden_local_agents)
 
     return HostsConfig(
         schema_version=sv,
@@ -751,6 +834,7 @@ def parse_coord_hosts_toml(
     seed_fields: frozenset[str] = D3_SEED_FIELD_NAMES,
     seed_host_domain: frozenset[str] = DEFAULT_SEED_HOST_DOMAIN,
     seed_channels: Iterable[Mapping[str, Any]] | None = None,
+    forbidden_local_agents: Iterable[str] = (),
 ) -> HostsConfig:
     """Parse TOML text with stdlib tomllib and run all coord-hosts validations."""
     try:
@@ -767,6 +851,7 @@ def parse_coord_hosts_toml(
         seed_fields=seed_fields,
         seed_host_domain=seed_host_domain,
         seed_channels=seed_channels,
+        forbidden_local_agents=forbidden_local_agents,
     )
 
 
@@ -853,6 +938,7 @@ def load_coord_hosts(
     seed_fields: frozenset[str] = D3_SEED_FIELD_NAMES,
     seed_host_domain: frozenset[str] = DEFAULT_SEED_HOST_DOMAIN,
     seed_channels: Iterable[Mapping[str, Any]] | None = None,
+    forbidden_local_agents: Iterable[str] = (),
 ) -> HostsConfig:
     """Load and validate `coord-hosts.toml`.
 
@@ -889,6 +975,7 @@ def load_coord_hosts(
         seed_fields=seed_fields,
         seed_host_domain=seed_host_domain,
         seed_channels=seed_channels,
+        forbidden_local_agents=forbidden_local_agents,
     )
 
 
@@ -906,7 +993,7 @@ def migrate_legacy_models_yaml_to_hosts_toml(
     remote_ssh_alias: str | None = None,
     orca_binary: str = "orca",
     ssh_binary: str = _DEFAULT_SSH_BINARY,
-    local_cli_binary: str = "codex",
+    local_cli_binary: str = _DEFAULT_LOCAL_CLI_BINARY,
 ) -> tuple[str, HostsConfig, dict[str, Any]]:
     """Split-migrate legacy `coord-models.yaml` into `coord-hosts.toml`.
 

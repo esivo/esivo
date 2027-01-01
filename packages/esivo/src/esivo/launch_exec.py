@@ -3,14 +3,16 @@
 
 Approved launch and transport contracts:
 
-- ``local_codex`` + ``managed_worker``:
-  ``orca orchestration worker-start ... --agent codex --spec-file <material>``
-  as one argv list (zero shell string, zero model injection).
+- Local ``managed_worker`` channels:
+  ``orca orchestration worker-start ... --agent <agent> --spec-file <material>``
+  as one argv list (zero shell string, zero model injection; ``<agent>`` comes
+  from ``[channels.<id>].worker_agent``).
 - Remote channels prefer the Orca managed terminal (``orca_terminal``): the
   reviewed fixed ``/bin/bash`` launcher runs ``prepare`` over ssh (remote-side
-  detection, detached checkout, zero-overwrite placement, trust binding), then
+  detection, detached checkout, zero-overwrite placement), then
   ``orca terminal create --environment <remote> --worktree path:<tree>
-  --command "/bin/bash <launcher> run ..."``.
+  --command "/bin/bash <launcher> run ..."`` using the command template from
+  ``[channels.<id>].launch_command``.
   Only when the remote Orca runtime is unavailable (read-only
   ``orca terminal list`` probe) may ``remote_tmux`` run the same launcher
   inside tmux; ``remote_nohup`` additionally requires tmux to be absent
@@ -426,11 +428,25 @@ def resolve_channel_executor(
                 f"orca_agent executor binary does not identify as orca: {orca.binary_path!r}",
                 detail={"channel": channel, "binary_path": orca.binary_path},
             )
+        if not ch_cfg.worker_agent or not _SAFE_TOKEN_RE.fullmatch(ch_cfg.worker_agent):
+            raise CoordKitError(
+                "USAGE_ERROR",
+                (
+                    f"managed_worker channel {channel!r} requires "
+                    f"[channels.{channel}].worker_agent in coord-hosts.toml"
+                ),
+                detail={
+                    "channel": channel,
+                    "mode": mode,
+                    "reason": "worker_agent_not_configured",
+                },
+            )
         return {
             "channel": channel,
             "mode": mode,
             "host": "local",
             "orca_binary": orca.binary_path,
+            "worker_agent": ch_cfg.worker_agent,
             "allowed_modes": allowed,
             "fallback_modes": ch_cfg.fallback_modes,
         }
@@ -487,6 +503,7 @@ def resolve_channel_executor(
             ),
             detail={"channel": channel, "python_path": remote_host.python_path},
         )
+    launch_command = _validate_launch_command(ch_cfg.launch_command, channel=channel)
     return {
         "channel": channel,
         "mode": mode,
@@ -496,6 +513,7 @@ def resolve_channel_executor(
         "ssh_alias": remote_host.ssh_alias,
         "remote_python": remote_host.python_path,
         "orca_binary": orca_remote.binary_path,
+        "launch_command": launch_command,
         "allowed_modes": allowed,
         "fallback_modes": ch_cfg.fallback_modes,
     }
@@ -683,59 +701,71 @@ _REMOTE_PARAMS_LOADER = "\n".join(
     ]
 )
 
-_CLAUDE_TRUST_BLOCK = "\n".join(
-    [
-        '  "$PY" - "$REVIEW_TREE" <<\'PY\''
-        ' || { echo "COORDKIT_REMOTE trust_bind_failed" >&2; exit 69; }',
-        "import json, os, sys",
-        "tree = sys.argv[1]",
-        "cfg = os.path.expanduser('~/.claude.json')",
-        "data = json.load(open(cfg, encoding='utf-8')) if os.path.exists(cfg) else {}",
-        "data.setdefault('projects', {}).setdefault(tree, {})['hasTrustDialogAccepted'] = True",
-        "tmp = cfg + '.tmp-coordkit'",
-        "with open(tmp, 'w', encoding='utf-8') as f:",
-        "    json.dump(data, f, indent=2)",
-        "os.replace(tmp, cfg)",
-        "PY",
-    ]
-)
+def _validate_launch_command(launch_command: Any, *, channel: str) -> str:
+    """Validate a user-configured single-line ASCII remote launcher command template."""
+    if (
+        not isinstance(launch_command, str)
+        or not launch_command.strip()
+        or not launch_command.isascii()
+        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in launch_command)
+    ):
+        raise CoordKitError(
+            "USAGE_ERROR",
+            (
+                f"remote channel {channel!r} requires a non-empty single-line ASCII "
+                f"[channels.{channel}].launch_command in coord-hosts.toml"
+            ),
+            detail={"channel": channel, "reason": "launch_command_not_configured"},
+        )
+    return launch_command.strip()
 
-#: Both remote channels write the review process exit code exclusively to
-#: ``$OUTBOX_DIR/run.rc`` (single line ``RC=<n>``) so exit verification can
-#: read the remote return code over read-only SSH alongside session/PID checks.
-_CLAUDE_RUN_BLOCK = "\n".join(
-    [
-        '  claude -p "$(cat "$OUTBOX_DIR/prompt.txt")" --dangerously-skip-permissions'
-        ' </dev/null 2>&1 | tee "$OUTBOX_DIR/run.log"',
-        '  echo "RC=${PIPESTATUS[0]}" >> "$OUTBOX_DIR/run.log"',
-        '  RUN_LAST=""; while IFS= read -r RUN_LINE || [ -n "$RUN_LINE" ]; do'
-        ' RUN_LAST="$RUN_LINE"; done < "$OUTBOX_DIR/run.log"',
-        '  ( set -o noclobber; echo "$RUN_LAST" > "$OUTBOX_DIR/run.rc" ) 2>/dev/null',
-    ]
-)
 
-_CODEX_RUN_BLOCK = "\n".join(
-    [
-        '  codex --dangerously-bypass-approvals-and-sandbox "$(cat "$OUTBOX_DIR/prompt.txt")"',
-        "  RUN_RC=$?",
-        '  ( set -o noclobber; echo "RC=$RUN_RC" > "$OUTBOX_DIR/run.rc" ) 2>/dev/null',
-    ]
-)
+def _render_remote_run_block(launch_command: str, *, channel: str) -> str:
+    """Render the remote ``run`` arm from a validated user-configured command template.
+
+    Supports optional ``{prompt_file}``, ``{outbox_dir}``, and ``{review_tree}``
+    placeholders alongside direct ``$OUTBOX_DIR`` / ``$REVIEW_TREE`` shell
+    references, and writes the process exit code exclusively to
+    ``$OUTBOX_DIR/run.rc`` (single line ``RC=<n>``).
+    """
+    cmd = _validate_launch_command(launch_command, channel=channel)
+    rendered = (
+        cmd.replace("{prompt_file}", "$OUTBOX_DIR/prompt.txt")
+        .replace("{outbox_dir}", "$OUTBOX_DIR")
+        .replace("{review_tree}", "$REVIEW_TREE")
+    )
+    return "\n".join(
+        [
+            f'  ( {rendered} ) </dev/null 2>&1 | tee "$OUTBOX_DIR/run.log"',
+            "  RUN_RC=${PIPESTATUS[0]}",
+            '  echo "RC=$RUN_RC" >> "$OUTBOX_DIR/run.log"',
+            '  ( set -o noclobber; echo "RC=$RUN_RC" > "$OUTBOX_DIR/run.rc" ) 2>/dev/null',
+        ]
+    )
 
 
 def build_remote_launch_script(
     channel: str,
     *,
     allowed_modes: Sequence[str],
+    launch_command: str,
 ) -> str:
-    """Build the reviewed fixed ``/bin/bash`` launcher for one remote channel.
+    """Build the reviewed fixed ``/bin/bash`` launcher for one configured remote channel.
 
     Actions: ``check`` (read-only detection) | ``launch`` (prepare +
     tmux/nohup start) | ``prepare`` (prepare only; the Orca managed terminal
-    then runs ``run``) | ``run`` (the review process itself).
+    then runs ``run``) | ``run`` (the configured remote command itself).
     """
-    if channel not in ("remote_claude", "remote_codex"):
-        raise CoordKitError("USAGE_ERROR", f"no remote launcher for channel {channel!r}")
+    if (
+        not isinstance(channel, str)
+        or not channel.isascii()
+        or not _SAFE_TOKEN_RE.fullmatch(channel)
+    ):
+        raise CoordKitError(
+            "USAGE_ERROR",
+            f"invalid remote channel identifier {channel!r}",
+            detail={"channel": channel, "reason": "invalid_channel"},
+        )
     modes = tuple(allowed_modes)
     if not modes:
         raise CoordKitError(
@@ -743,6 +773,17 @@ def build_remote_launch_script(
             f"channel {channel!r} has no configured launch modes",
             detail={"channel": channel, "reason": "channel_not_configured"},
         )
+    if not any(m in REMOTE_LAUNCH_MODES for m in modes):
+        raise CoordKitError(
+            "CHANNEL_MODE_FORBIDDEN",
+            f"channel {channel!r} has no configured remote launch modes",
+            detail={
+                "channel": channel,
+                "allowed_modes": list(modes),
+                "reason": "no_remote_launch_modes",
+            },
+        )
+    run_block = _render_remote_run_block(launch_command, channel=channel)
     mode_case = "\n".join(
         ["check_form() {", '  case "$MODE" in']
         + (["    orca_terminal) : ;;"] if "orca_terminal" in modes else [])
@@ -861,8 +902,6 @@ def build_remote_launch_script(
         ' place_new "${ATT_STAGED[$i]}" "$OUTBOX_DIR/inbox/${ATT_NAMES[$i]}"; done',
         "  fi",
     ]
-    if channel == "remote_claude":
-        lines.append(_CLAUDE_TRUST_BLOCK)
     lines += [
         "}",
         'case "$ACTION" in',
@@ -883,7 +922,7 @@ def build_remote_launch_script(
         "  exit 0 ;;",
         "run)",
         '  cd "$REVIEW_TREE" || exit 69',
-        _CLAUDE_RUN_BLOCK if channel == "remote_claude" else _CODEX_RUN_BLOCK,
+        run_block,
         " ;;",
         "*)",
         '  echo "COORDKIT_REMOTE usage" >&2; exit 64 ;;',
@@ -1076,7 +1115,12 @@ def prepare_remote_check_plan(
     )
     prefix = remote_staging_prefix(request_key)
     remote_script, remote_check = f"{prefix}-launch.sh", f"{prefix}-check.json"
-    script_text = build_remote_launch_script(channel, allowed_modes=modes)
+    launch_command = _validate_launch_command(executor.get("launch_command"), channel=channel)
+    script_text = build_remote_launch_script(
+        channel,
+        allowed_modes=modes,
+        launch_command=launch_command,
+    )
     params = _remote_params(
         channel=channel,
         mode=mode,
@@ -1314,7 +1358,12 @@ def prepare_remote_transfer_plan(
     remote_prompt = f"{prefix}-prompt.txt"
     remote_atts = [f"{prefix}-att{i}.bin" for i in range(len(attachments))]
 
-    script_text = build_remote_launch_script(channel, allowed_modes=modes)
+    launch_command = _validate_launch_command(executor.get("launch_command"), channel=channel)
+    script_text = build_remote_launch_script(
+        channel,
+        allowed_modes=modes,
+        launch_command=launch_command,
+    )
     params = _remote_params(
         channel=channel,
         mode=mode,
@@ -1402,7 +1451,24 @@ def build_local_managed_argv(
     review_tree: Path,
     material_file: Path,
 ) -> list[str]:
-    """Build strict argv list (zero shell string, zero model injection) for local_codex."""
+    """Build strict argv list (zero shell string, zero model injection) for managed_worker."""
+    agent = executor.get("worker_agent")
+    if (
+        not isinstance(agent, str)
+        or not agent.isascii()
+        or not _SAFE_TOKEN_RE.fullmatch(agent)
+    ):
+        raise CoordKitError(
+            "USAGE_ERROR",
+            (
+                "local managed_worker executor requires a valid configured "
+                "worker_agent token"
+            ),
+            detail={
+                "channel": executor.get("channel"),
+                "reason": "worker_agent_not_configured",
+            },
+        )
     return [
         str(executor["orca_binary"]),
         "orchestration",
@@ -1410,7 +1476,7 @@ def build_local_managed_argv(
         "--environment",
         "local",
         "--agent",
-        "codex",
+        agent,
         "--worktree",
         f"path:{review_tree}",
         "--spec-file",
