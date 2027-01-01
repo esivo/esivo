@@ -238,12 +238,12 @@ def make_call(
     seq: int,
     call_id: str,
     point: str,
-    argv: Any,
+    argv,
     transport: str,
-    rc: Any,
+    rc,
     complete: bool,
     stdout: bytes | bytearray | str | None,
-    blobs: list[dict[str, Any]],
+    blobs: list,
 ) -> dict[str, Any]:
     """Build one ``evidence_v1`` call entry and append any captured stdout blob.
 
@@ -254,7 +254,7 @@ def make_call(
     """
     blob = encode_blob(stdout)
     if blob is not None:
-        stdout_ref: int | None = len(blobs)
+        stdout_ref = len(blobs)
         blobs.append(blob)
     else:
         stdout_ref = None
@@ -283,19 +283,17 @@ def validate_evidence_v1(doc: object) -> list[str]:
         return ["evidence_not_object"]
     if doc.get("version") != EVIDENCE_V1_VERSION:
         issues.append("version_not_v1")
-    plan = doc.get("plan")
-    slots = doc.get("slots")
-    calls = doc.get("calls")
-    blobs = doc.get("blobs")
+    plan, slots, calls, blobs = (
+        doc.get("plan"),
+        doc.get("slots"),
+        doc.get("calls"),
+        doc.get("blobs"),
+    )
     for name, seq in (("plan", plan), ("slots", slots), ("calls", calls), ("blobs", blobs)):
         if not isinstance(seq, list):
             issues.append(f"{name}_not_list")
     if issues:
         return issues
-    assert isinstance(plan, list)
-    assert isinstance(slots, list)
-    assert isinstance(calls, list)
-    assert isinstance(blobs, list)
     if doc.get("count") != len(calls):
         issues.append("count_mismatch")
     plan_ids = [p.get("id") for p in plan if isinstance(p, dict)]
@@ -356,7 +354,7 @@ def validate_evidence_v1(doc: object) -> list[str]:
             issues.append("blob_length_mismatch")
         if hashlib.sha256(raw).hexdigest() != b.get("sha256"):
             issues.append("blob_sha256_mismatch")
-    orphan = [i for i, _b in enumerate(blobs) if i not in seen_call_refs]
+    orphan = [i for i, b in enumerate(blobs) if i not in seen_call_refs]
     if orphan:
         issues.append("blob_orphaned")
     return issues
@@ -1112,10 +1110,10 @@ def execute_box_check(
                 "captures": captures,
             }
     argv = list(plan["ssh_check_argv"])
-    check_id = f"4.{len(plan['scp_argvs'])}"
     try:
         proc = run_fn(argv, timeout=PROBE_TIMEOUT_S, env=None)
     except subprocess.TimeoutExpired as exc:
+        check_id = f"4.{len(plan['scp_argvs'])}"
         captures.append(
             {
                 "id": check_id,
@@ -1133,6 +1131,7 @@ def execute_box_check(
             "captures": captures,
         }
     except OSError as exc:
+        check_id = f"4.{len(plan['scp_argvs'])}"
         captures.append(
             {
                 "id": check_id,
@@ -1149,6 +1148,7 @@ def execute_box_check(
             "steps": steps,
             "captures": captures,
         }
+    check_id = f"4.{len(plan['scp_argvs'])}"
     captures.append(
         {
             "id": check_id,
@@ -1161,7 +1161,7 @@ def execute_box_check(
     )
     steps.append({"argv": argv, "rc": proc.returncode})
     err = _decode(proc.stderr)[-400:]
-    _findings, obs = _marker_findings(proc.stdout, invocation="ssh-check", rc=proc.returncode)
+    findings, obs = _marker_findings(proc.stdout, invocation="ssh-check", rc=proc.returncode)
     roles = {d.role for d in obs.declarations}
     if proc.returncode == BOX_RC_OK:
         # Full-stdout check verdict: stdout must contain exclusively the CHECK
@@ -1272,9 +1272,6 @@ def prepare_box_transfer_plan(
                 "EXECUTOR_MISMATCH",
                 f"orca_terminal requires a safe box environment name: {box_environment!r}",
             )
-        remote_run_cmd = " ".join(
-            ["/bin/bash", remote_script, "run", remote_params, str(executor["box_python"])]
-        )
         orca_terminal_argv = [
             str(executor["orca_binary"]),
             "terminal",
@@ -1286,7 +1283,9 @@ def prepare_box_transfer_plan(
             "--title",
             session,
             "--command",
-            remote_run_cmd,
+            " ".join(
+                ["/bin/bash", remote_script, "run", remote_params, str(executor["box_python"])]
+            ),
             "--json",
         ]
     return {
@@ -1340,7 +1339,7 @@ def _decode(raw: Any) -> str:
     return str(raw)
 
 
-def _evidence_summary(findings: _evr.Findings) -> dict[str, Any]:
+def _evidence_summary(findings: "_evr.Findings") -> dict[str, Any]:
     """Return reconciliation summary (classification, vetoes, conflicts, parse issues)."""
     return {
         "classification": findings.classification,
@@ -1361,12 +1360,12 @@ def _evidence_summary(findings: _evr.Findings) -> dict[str, Any]:
 def _launch_findings(
     argv: Sequence[str] | None,
     rc: int | None,
-    stdout: Any,
+    stdout: bytes | str | None,
     *,
     invocation: str,
     attempt_ref: str = "",
     site: str = "local",
-) -> _evr.Findings:
+) -> "_evr.Findings":
     """Reconcile one launch command's argv (constructed) and response (with transport_rc)."""
     obs: list[_ev.Observation] = []
     if argv is not None:
@@ -1417,7 +1416,7 @@ def _marker_findings(
     rc: int | None,
     attempt_ref: str = "",
     site: str = "box",
-) -> tuple[_evr.Findings, _ev.Observation]:
+) -> tuple["_evr.Findings", _ev.Observation]:
     """Reconcile a full-stdout SSH marker stream (mixed/conflicting/corrupt lines)."""
     payload = stdout if stdout is not None else ""
     obs = _ev.extract(
@@ -1440,7 +1439,7 @@ def _marker_findings(
     return findings, obs
 
 
-def _receipt_triple(findings: _evr.Findings) -> dict[str, str | None]:
+def _receipt_triple(findings: "_evr.Findings") -> dict[str, str | None]:
     """Extract the root-level managed identity triple (run_id, task_id, dispatch_id).
 
     Envelope layers cannot backfill root members (``len(c.ref[1]) == 1``);
@@ -1470,10 +1469,10 @@ _STRUCTURAL_CODES = _evr.STRUCTURAL_INVALID_CODES
 
 
 def _structural_invalids(
-    findings: _evr.Findings,
+    findings: "_evr.Findings",
     *,
     ignore_handle_typing: bool = False,
-) -> list[_evr.Invalid]:
+) -> list:
     """Filter structural parse defects.
 
     Recursive handle scanning in terminal-create/terminal-show legitimately
@@ -1481,16 +1480,16 @@ def _structural_invalids(
     with ``wrong_type``; that annotation is exempted when
     ``ignore_handle_typing=True``.
     """
-    out: list[_evr.Invalid] = []
-    for item in findings.invalid:
+    out = []
+    for i in findings.invalid:
         if (
-            item.code == "wrong_type"
+            i.code == "wrong_type"
             and ignore_handle_typing
-            and item.detail.startswith("role=terminal_handle.")
+            and i.detail.startswith("role=terminal_handle.")
         ):
             continue
-        if item.code in _STRUCTURAL_CODES:
-            out.append(item)
+        if i.code in _STRUCTURAL_CODES:
+            out.append(i)
     return out
 
 
@@ -1826,11 +1825,12 @@ def _run_orca_terminal_create(
                 steps=steps,
                 captures=captures or [],
             )
+        reason = "orca_terminal_handle_missing"
         return LaunchOutcome(
             "outcome_unknown",
             rc,
             detail={
-                "reason": "orca_terminal_handle_missing",
+                "reason": reason,
                 "response": _json_or_none(out_txt),
                 **summary,
             },
@@ -2033,15 +2033,19 @@ def execute_box_plan(plan: Mapping[str, Any], *, runner: ProcRunner | None = Non
         roles = {d.role for d in obs.declarations}
         if plan.get("mode") == "orca_terminal":
             # Prepare step: PREPARED must be present without other action or corrupt markers.
-            bad_roles = roles & {_ev.MARKER_CHECK, _ev.MARKER_LAUNCHED, _ev.MARKER_CORRUPT}
-            if _ev.MARKER_PREPARED not in roles or bad_roles:
+            if _ev.MARKER_PREPARED not in roles or roles & {
+                _ev.MARKER_CHECK,
+                _ev.MARKER_LAUNCHED,
+                _ev.MARKER_CORRUPT,
+            }:
                 return LaunchOutcome(
                     "outcome_unknown",
                     rc,
                     detail={
                         "reason": (
                             "check_marker_not_exclusive"
-                            if bad_roles
+                            if roles
+                            & {_ev.MARKER_CHECK, _ev.MARKER_LAUNCHED, _ev.MARKER_CORRUPT}
                             else "prepare_marker_missing"
                         ),
                         "stdout_tail": out_txt[-400:],
@@ -2204,7 +2208,6 @@ def probe_box_session(
     proc, err = _run_probe(argv, runner)
     if err is not None:
         return err
-    assert proc is not None
     special = _ssh_probe_state(proc.returncode, argv)
     if special is not None:
         return special
@@ -2212,8 +2215,10 @@ def probe_box_session(
         return {"state": "absent", "rc": proc.returncode, "argv": argv}
     line = _decode(proc.stdout).strip().splitlines()
     name, _sep, start_cmd = (line[0] if line else "").partition("|")
-    prefix = remote_staging_prefix(request_key)
-    expected_cmd = f"{prefix}-launch.sh run {prefix}-params.json"
+    expected_cmd = (
+        f"{remote_staging_prefix(request_key)}-launch.sh run "
+        f"{remote_staging_prefix(request_key)}-params.json"
+    )
     if name != session or expected_cmd not in start_cmd:
         return {
             "state": "foreign_session",
@@ -2253,7 +2258,6 @@ def probe_box_pid(
     proc, err = _run_probe(argv, runner)
     if err is not None:
         return err
-    assert proc is not None
     special = _ssh_probe_state(proc.returncode, argv)
     if special is not None:
         return special
@@ -2311,7 +2315,6 @@ def probe_orca_terminal(
     proc, err = _run_probe(argv, runner, env=_orca_env())
     if err is not None:
         return err
-    assert proc is not None
     if proc.returncode == CLI_EXIT_RECEIPT_LOST:
         return {"state": "exit_49", "argv": argv}
     if proc.returncode != 0:
@@ -2375,7 +2378,6 @@ def probe_local_managed(
     proc, err = _run_probe(argv, runner, env=_orca_env())
     if err is not None:
         return err
-    assert proc is not None
     if proc.returncode == CLI_EXIT_RECEIPT_LOST:
         return {"state": "exit_49", "argv": argv}
     if proc.returncode != 0:
@@ -2406,7 +2408,6 @@ def probe_local_managed(
         }
     if any(observed[k] != str(managed_receipt[k]) for k in ("dispatch_id", "task_id", "run_id")):
         return {"state": "foreign_dispatch", "observed": observed, "argv": argv}
-    assert observed["worktree"] is not None
     if observed["worktree"].removeprefix("path:").rstrip("/\\") != review_tree.rstrip("/\\"):
         return {"state": "foreign_dispatch", "observed": observed, "argv": argv}
     status = (_first_str(body, ("state", "status")) or "").lower()
