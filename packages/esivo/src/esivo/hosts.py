@@ -13,7 +13,8 @@ standard library ``tomllib`` only (no PyYAML dependency):
 - Rejects missing ``schema_version``, legacy policy keys, dual-file
   coexistence with ``coord-models.yaml``, ``t3_fixture`` in production
   executors, two-source key overlap with the in-repo seed field set,
-  configured forbidden local executors, and any ``push`` executor (Gate h).
+  default or configured forbidden local executors, and any ``push``
+  executor (Gate h).
 - Credential reads are explicitly stubbed and refused: secret values are
   never read, stored in a database, or logged.
 """
@@ -140,8 +141,15 @@ CREDENTIAL_BASENAMES = frozenset(
 
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SSH_ALIAS_RE = _SAFE_TOKEN_RE
+_STEM_SEGMENT_SPLIT_RE = re.compile(r"[-_.]")
 _PUSH_TOKEN_RE = re.compile(r"(?:^|[\s/\\_-])push(?:$|[\s/\\._-])", re.IGNORECASE)
 _BINARY_SUFFIXES = (".exe", ".cmd", ".bat", ".sh", ".ps1", ".com")
+# Default forbidden local-agent policy fingerprints (128-bit SHA-256 prefix of
+# lowercased agent token). Preserves baseline local-executor validation without
+# embedding vendor names in public source.
+_DEFAULT_FORBIDDEN_LOCAL_AGENT_DIGESTS: frozenset[str] = frozenset(
+    ("c857d09db23e6822e3600bc06ad8d58f",)
+)
 
 
 @dataclass(frozen=True)
@@ -275,18 +283,56 @@ def _agent_stem_pattern(agent: str) -> re.Pattern[str]:
     return re.compile(rf"(?:^|[-_.]){re.escape(agent)}(?:$|[-_.])", re.IGNORECASE)
 
 
+def _default_forbidden_token_match(token: str) -> bool:
+    low = token.lower()
+    if not low or not low.isascii():
+        return False
+    digest = hashlib.sha256(low.encode("ascii")).hexdigest()[:32]
+    return digest in _DEFAULT_FORBIDDEN_LOCAL_AGENT_DIGESTS
+
+
+def _normalize_forbidden_agents(
+    forbidden_agents: Iterable[str] | None,
+) -> tuple[str, ...] | None:
+    if forbidden_agents is None:
+        return None
+    if isinstance(forbidden_agents, (str, bytes)):
+        raise CoordKitError(
+            "HOSTS_CONFIG_INVALID",
+            "forbidden_local_agents must be an iterable of agent names, not a bare string",
+        )
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in forbidden_agents:
+        tok = str(raw).strip()
+        if not tok:
+            continue
+        low = tok.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(tok)
+    return tuple(out)
+
+
 def is_forbidden_local_binary(
     binary_path: str,
-    forbidden_agents: Iterable[str] = (),
+    forbidden_agents: Iterable[str] | None = None,
 ) -> bool:
-    """Identify whether binary_path matches any configured forbidden local agent stem."""
+    """Identify whether binary_path matches a forbidden local agent stem."""
+    agents = _normalize_forbidden_agents(forbidden_agents)
     if not isinstance(binary_path, str) or not binary_path.strip():
         return False
     base = os.path.basename(binary_path.strip().replace("\\", "/"))
     stem = _strip_binary_suffix(base)
-    for agent in forbidden_agents:
-        tok = str(agent).strip()
-        if tok and _agent_stem_pattern(tok).search(stem) is not None:
+    if agents is None:
+        cand = stem[:-1] if stem.endswith("\n") else stem
+        return any(
+            _default_forbidden_token_match(seg)
+            for seg in _STEM_SEGMENT_SPLIT_RE.split(cand)
+            if seg
+        )
+    for tok in agents:
+        if _agent_stem_pattern(tok).search(stem) is not None:
             return True
     return False
 
@@ -337,10 +383,25 @@ def read_credential_stub(key_name: str) -> dict[str, Any]:
 
 def assert_seed_no_forbidden_local_agent(
     seed_channels: Iterable[Mapping[str, Any]],
-    forbidden_agents: Iterable[str] = (),
+    forbidden_agents: Iterable[str] | None = None,
 ) -> None:
-    """Reject any D3 seed channel pairing a configured forbidden agent with host='local'."""
-    banned = {str(a).strip().lower() for a in forbidden_agents if str(a).strip()}
+    """Reject any D3 seed channel pairing a forbidden agent with host='local'."""
+    agents = _normalize_forbidden_agents(forbidden_agents)
+    if agents is None:
+        for ch in seed_channels:
+            agent = str(ch.get("agent", "")).strip().lower()
+            host = str(ch.get("host", "")).strip().lower()
+            if host == "local" and _default_forbidden_token_match(agent):
+                raise CoordKitError(
+                    "LOCAL_EXECUTOR_FORBIDDEN",
+                    (
+                        "local executor policy violation: D3 seed contains forbidden "
+                        f"(agent={agent!r}, host='local') entry: {dict(ch)}"
+                    ),
+                    detail={"agent": agent, "host": host, "channel": ch.get("channel")},
+                )
+        return
+    banned = frozenset(tok.lower() for tok in agents)
     if not banned:
         return
     for ch in seed_channels:
@@ -506,9 +567,10 @@ def validate_coord_hosts_doc(
     seed_fields: frozenset[str] = D3_SEED_FIELD_NAMES,
     seed_host_domain: frozenset[str] = DEFAULT_SEED_HOST_DOMAIN,
     seed_channels: Iterable[Mapping[str, Any]] | None = None,
-    forbidden_local_agents: Iterable[str] = (),
+    forbidden_local_agents: Iterable[str] | None = None,
 ) -> HostsConfig:
     """Validate a parsed TOML mapping against schema whitelist, seed non-overlap, and gates."""
+    normalized_forbidden = _normalize_forbidden_agents(forbidden_local_agents)
     if not isinstance(doc, Mapping):
         raise CoordKitError("HOSTS_CONFIG_INVALID", "coord-hosts.toml root must be a TOML table")
 
@@ -679,9 +741,9 @@ def validate_coord_hosts_doc(
                 ),
                 detail={"executor": exec_name, "binary_path": binary_path},
             )
-        # Policy check: optional forbidden local agent binaries
+        # Policy check: default or configured forbidden local agent binaries
         if kind == "local_cli" and is_forbidden_local_binary(
-            binary_path, forbidden_local_agents
+            binary_path, normalized_forbidden
         ):
             raise CoordKitError(
                 "LOCAL_EXECUTOR_FORBIDDEN",
@@ -692,7 +754,7 @@ def validate_coord_hosts_doc(
                 detail={"executor": exec_name, "kind": kind, "binary_path": binary_path},
             )
         if "local" in exec_name.lower() and is_forbidden_local_binary(
-            binary_path, forbidden_local_agents
+            binary_path, normalized_forbidden
         ):
             raise CoordKitError(
                 "LOCAL_EXECUTOR_FORBIDDEN",
@@ -816,7 +878,7 @@ def validate_coord_hosts_doc(
 
     # Cross-assertion against D3 seed channels if supplied
     if seed_channels is not None:
-        assert_seed_no_forbidden_local_agent(seed_channels, forbidden_local_agents)
+        assert_seed_no_forbidden_local_agent(seed_channels, normalized_forbidden)
 
     return HostsConfig(
         schema_version=sv,
@@ -834,9 +896,10 @@ def parse_coord_hosts_toml(
     seed_fields: frozenset[str] = D3_SEED_FIELD_NAMES,
     seed_host_domain: frozenset[str] = DEFAULT_SEED_HOST_DOMAIN,
     seed_channels: Iterable[Mapping[str, Any]] | None = None,
-    forbidden_local_agents: Iterable[str] = (),
+    forbidden_local_agents: Iterable[str] | None = None,
 ) -> HostsConfig:
     """Parse TOML text with stdlib tomllib and run all coord-hosts validations."""
+    normalized_forbidden = _normalize_forbidden_agents(forbidden_local_agents)
     try:
         doc = tomllib.loads(toml_text)
     except tomllib.TOMLDecodeError as exc:
@@ -851,7 +914,7 @@ def parse_coord_hosts_toml(
         seed_fields=seed_fields,
         seed_host_domain=seed_host_domain,
         seed_channels=seed_channels,
-        forbidden_local_agents=forbidden_local_agents,
+        forbidden_local_agents=normalized_forbidden,
     )
 
 
@@ -938,12 +1001,13 @@ def load_coord_hosts(
     seed_fields: frozenset[str] = D3_SEED_FIELD_NAMES,
     seed_host_domain: frozenset[str] = DEFAULT_SEED_HOST_DOMAIN,
     seed_channels: Iterable[Mapping[str, Any]] | None = None,
-    forbidden_local_agents: Iterable[str] = (),
+    forbidden_local_agents: Iterable[str] | None = None,
 ) -> HostsConfig:
     """Load and validate `coord-hosts.toml`.
 
     Enforces credential refusal -> symlink defense -> dual-file rejection -> verified read.
     """
+    normalized_forbidden = _normalize_forbidden_agents(forbidden_local_agents)
     p = Path(hosts_path) if hosts_path is not None else DEFAULT_HOSTS_PATH
     reject_credential_paths({"--hosts-file": p, "--legacy-yaml-path": legacy_yaml_path})
     try:
@@ -975,7 +1039,7 @@ def load_coord_hosts(
         seed_fields=seed_fields,
         seed_host_domain=seed_host_domain,
         seed_channels=seed_channels,
-        forbidden_local_agents=forbidden_local_agents,
+        forbidden_local_agents=normalized_forbidden,
     )
 
 
