@@ -60,11 +60,11 @@ __all__ = [
     "GROUP_COMMAND_CONCLUSION", "GROUP_MARKER", "GROUP_ARGV", "GROUP_DB_IDENTITY",
     "GROUP_LIVE",
     "MARKER_CHECK", "MARKER_PREPARED", "MARKER_LAUNCHED", "MARKER_CORRUPT",
-    "MARKER_BOX", "LOG_LINE",
+    "MARKER_REMOTE", "LOG_LINE",
     "ROLE_UNCLASSIFIED",
     "EVIDENCE_V1_SLOT_STATES", "EVIDENCE_V1_LOCAL_COMMANDS",
-    "EVIDENCE_V1_BOX_CHECK_COMMANDS",
-    "EVIDENCE_V1_BOX_BASIC_SCP_COUNT",
+    "EVIDENCE_V1_REMOTE_CHECK_COMMANDS",
+    "EVIDENCE_V1_REMOTE_BASIC_SCP_COUNT",
     "evidence_v1_call_command", "evidence_v1_required_commands",
     "validate_evidence_v1_graph",
     "extract", "collect",
@@ -135,7 +135,7 @@ MARKER_CHECK = "marker_check"
 MARKER_PREPARED = "marker_prepared"
 MARKER_LAUNCHED = "marker_launched"
 MARKER_CORRUPT = "marker_corrupt"
-MARKER_BOX = "marker_box"
+MARKER_REMOTE = "marker_remote"
 LOG_LINE = "log_line"
 ROLE_UNCLASSIFIED = "unclassified"
 
@@ -266,7 +266,7 @@ _ROLE_SPECS += [
     _rs("marker.pid", GROUP_MARKER, "pid", TIER_POSITIVE),
     _rs("marker.mode", GROUP_MARKER, "mode", TIER_POSITIVE),
     _rs(MARKER_CORRUPT, GROUP_MARKER, "corrupt", TIER_METADATA),
-    _rs(MARKER_BOX, GROUP_MARKER, "box", TIER_METADATA),
+    _rs(MARKER_REMOTE, GROUP_MARKER, "remote", TIER_METADATA),
     _rs(LOG_LINE, GROUP_MARKER, "log", TIER_METADATA),
 ]
 
@@ -1296,11 +1296,11 @@ EVIDENCE_V1_SLOT_STATES = ("called", "confirmed_not_executed", "not_reached")
 #: provable construction failure. Both stages enter the plan; early stops are
 #: recorded as ``not_reached`` with a gap reason.
 EVIDENCE_V1_LOCAL_COMMANDS = ("git-worktree-add", "worker-start")
-#: Box check-phase required commands: two scp transfers (launcher script and
+#: Remote check-phase required commands: two scp transfers (launcher script and
 #: check params) followed by ``ssh-check``.
-EVIDENCE_V1_BOX_CHECK_COMMANDS = ("scp", "scp", "ssh-check")
-#: Box launch-phase base scp count (script, params, prompt) before attachments.
-EVIDENCE_V1_BOX_BASIC_SCP_COUNT = 3
+EVIDENCE_V1_REMOTE_CHECK_COMMANDS = ("scp", "scp", "ssh-check")
+#: Remote launch-phase base scp count (script, params, prompt) before attachments.
+EVIDENCE_V1_REMOTE_BASIC_SCP_COUNT = 3
 #: Launcher action tokens following ``/bin/bash <script> <action>`` -> command label.
 _EVIDENCE_V1_SSH_ACTIONS = {
     "check": "ssh-check",
@@ -1344,11 +1344,11 @@ def evidence_v1_required_commands(
 
     Never reads self-reported ``plan`` or ``calls`` from ``evidence_v1``:
     - ``managed_worker`` (local chain): ``git-worktree-add`` -> ``worker-start``.
-    - Box modes (``box_tmux``, ``box_nohup``, ``orca_terminal``): always require
-      the check sequence (two ``scp`` transfers + ``ssh-check``). When the
-      launch phase was built (``scp_argvs`` recorded in launch detail, or
-      verified ``launch_outcome == "launched"`` because a successful box launch
-      must pass through the launch phase), also require
+    - Remote modes (``remote_tmux``, ``remote_nohup``, ``orca_terminal``):
+      always require the check sequence (two ``scp`` transfers + ``ssh-check``).
+      When the launch phase was built (``scp_argvs`` recorded in launch detail,
+      or verified ``launch_outcome == "launched"`` because a successful remote
+      launch must pass through the launch phase), also require
       ``3 + len(attachments)`` ``scp`` calls, followed by ``ssh-prepare`` (for
       ``orca_terminal``) or ``ssh-launch``, plus ``terminal-create`` when
       ``orca_terminal_argv`` was constructed. When launch preparation stopped
@@ -1360,15 +1360,15 @@ def evidence_v1_required_commands(
     """
     if mode == "managed_worker":
         return EVIDENCE_V1_LOCAL_COMMANDS
-    if mode in ("box_tmux", "box_nohup", "orca_terminal"):
+    if mode in ("remote_tmux", "remote_nohup", "orca_terminal"):
         n_att = len(attachments) if isinstance(attachments, (list, tuple)) else 0
-        required = list(EVIDENCE_V1_BOX_CHECK_COMMANDS)
-        box_built = (
+        required = list(EVIDENCE_V1_REMOTE_CHECK_COMMANDS)
+        remote_built = (
             (isinstance(scp_argvs, (list, tuple)) and len(scp_argvs) > 0)
             or launch_outcome == "launched"
         )
-        if box_built:
-            required += ["scp"] * (EVIDENCE_V1_BOX_BASIC_SCP_COUNT + n_att)
+        if remote_built:
+            required += ["scp"] * (EVIDENCE_V1_REMOTE_BASIC_SCP_COUNT + n_att)
             required.append("ssh-prepare" if mode == "orca_terminal" else "ssh-launch")
             if (
                 mode == "orca_terminal"
@@ -1589,8 +1589,8 @@ def _classify_marker_line(line_text: str) -> tuple[list[tuple[str, str, Any, str
     out: list[tuple[str, str, Any, str]] = []
     issues: list[str] = []
     stripped = line_text
-    if stripped.startswith("COORDKIT_BOX"):
-        return [("marker_box", "box", stripped, "str")], []
+    if stripped.startswith("COORDKIT_REMOTE"):
+        return [("marker_remote", "remote", stripped, "str")], []
     if stripped == _MARKER_CHECK_LINE:
         return [(MARKER_CHECK, "action=clear", "clear", "str")], []
     if stripped == _MARKER_PREPARED_LINE:
@@ -1637,11 +1637,11 @@ def _classify_marker_line(line_text: str) -> tuple[list[tuple[str, str, Any, str
                 out.append(("marker.pid", f"pid={pid_txt}", pid_txt, "str"))
             else:
                 return [(MARKER_CORRUPT, "grammar", stripped, "str")], ["marker_corrupt"]
-        if mode == "box_tmux" and pid_val is not None:
+        if mode == "remote_tmux" and pid_val is not None:
             return [(MARKER_CORRUPT, "mode_field_mismatch", stripped, "str")], ["marker_corrupt"]
-        if mode == "box_nohup" and session_val is not None:
+        if mode == "remote_nohup" and session_val is not None:
             return [(MARKER_CORRUPT, "mode_field_mismatch", stripped, "str")], ["marker_corrupt"]
-        if mode not in ("box_tmux", "box_nohup"):
+        if mode not in ("remote_tmux", "remote_nohup"):
             return [(MARKER_CORRUPT, "mode_unknown", stripped, "str")], ["marker_corrupt"]
         out.insert(0, (MARKER_LAUNCHED, "launched", mode, "str"))
         return out, issues

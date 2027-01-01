@@ -6,22 +6,24 @@ Approved launch and transport contracts:
 - ``local_codex`` + ``managed_worker``:
   ``orca orchestration worker-start ... --agent codex --spec-file <material>``
   as one argv list (zero shell string, zero model injection).
-- Box channels prefer the Orca managed terminal (``orca_terminal``): the
-  reviewed fixed ``/bin/bash`` launcher runs ``prepare`` over ssh (box-side
+- Remote channels prefer the Orca managed terminal (``orca_terminal``): the
+  reviewed fixed ``/bin/bash`` launcher runs ``prepare`` over ssh (remote-side
   detection, detached checkout, zero-overwrite placement, trust binding), then
-  ``orca terminal create --environment <box> --worktree path:<tree>
+  ``orca terminal create --environment <remote> --worktree path:<tree>
   --command "/bin/bash <launcher> run ..."``.
-  Only when the box Orca runtime is unavailable (read-only
-  ``orca terminal list`` probe) may ``box_tmux`` run the same launcher inside
-  tmux; ``box_nohup`` (``box_claude`` only) additionally requires tmux to be
-  absent box-side. Every fallback carries a reason registered in the ledger
-  hold.
+  Only when the remote Orca runtime is unavailable (read-only
+  ``orca terminal list`` probe) may ``remote_tmux`` run the same launcher
+  inside tmux; ``remote_nohup`` additionally requires tmux to be absent
+  remote-side. Allowed launch and fallback modes are configured per channel in
+  ``coord-hosts.toml`` (``[channels.<id>]``); unconfigured channels and absent
+  ``[hosts.remote]`` are disabled. Every fallback carries a reason registered
+  in the ledger hold.
 - Transport: ``scp`` transfers the launcher, a JSON params file, the review
   material, and attachments to safe ``/tmp`` names; every remote argument is a
   validated safe token; all free-form values travel inside the JSON params file
   (zero quote nesting). A read-only ``check`` action runs before any hold.
 
-Failure exit codes are fixed (``BOX_RC_*``) and mapped to
+Failure exit codes are fixed (``REMOTE_RC_*``) and mapped to
 ``LaunchOutcome.status``; nothing here raises on a launch failure - the caller
 lands the receipt first and then turns the outcome into an error. Recovery
 probes are read-only and prove ownership (request-key-bound staging prefix,
@@ -48,16 +50,6 @@ from . import evidence_rules as _evr
 from .errors import CoordKitError
 
 __all__ = [
-    "APPROVED_CHANNEL_MODES",
-    "BOX_FALLBACK_MODES",
-    "BOX_RC_CHECKOUT_FAILED",
-    "BOX_RC_COLLISION",
-    "BOX_RC_COMMIT_MISSING",
-    "BOX_RC_FORM_UNAVAILABLE",
-    "BOX_RC_LAUNCH_FAILED",
-    "BOX_RC_MEANING",
-    "BOX_RC_OK",
-    "BOX_RC_USAGE",
     "CLI_EXIT_RECEIPT_LOST",
     "EVIDENCE_SLOT_STATES",
     "EVIDENCE_TRANSPORTS",
@@ -66,32 +58,42 @@ __all__ = [
     "LaunchOutcome",
     "PROBE_TIMEOUT_S",
     "ProcRunner",
+    "REMOTE_FALLBACK_MODES",
+    "REMOTE_LAUNCH_MODES",
+    "REMOTE_RC_CHECKOUT_FAILED",
+    "REMOTE_RC_COLLISION",
+    "REMOTE_RC_COMMIT_MISSING",
+    "REMOTE_RC_FORM_UNAVAILABLE",
+    "REMOTE_RC_LAUNCH_FAILED",
+    "REMOTE_RC_MEANING",
+    "REMOTE_RC_OK",
+    "REMOTE_RC_USAGE",
     "SSH_CONNECT_TIMEOUT_S",
     "SSH_RC_TRANSPORT",
     "TRANSFER_TIMEOUT_S",
-    "build_box_launch_script",
     "build_local_managed_argv",
+    "build_remote_launch_script",
     "default_proc_runner",
     "default_tmux_session",
     "encode_blob",
-    "enforce_box_mode_order",
-    "execute_box_check",
-    "execute_box_plan",
+    "enforce_remote_mode_order",
     "execute_local_managed",
+    "execute_remote_check",
+    "execute_remote_plan",
     "is_safe_session_name",
     "make_call",
     "normalize_scp_local_path",
-    "prepare_box_check_plan",
-    "prepare_box_transfer_plan",
-    "probe_box_orca_runtime",
-    "probe_box_pid",
-    "probe_box_session",
+    "prepare_remote_check_plan",
+    "prepare_remote_transfer_plan",
     "probe_local_managed",
     "probe_orca_terminal",
+    "probe_remote_orca_runtime",
+    "probe_remote_pid",
+    "probe_remote_session",
     "remote_staging_prefix",
     "resolve_channel_executor",
     "validate_evidence_v1",
-    "validate_remote_box_path",
+    "validate_remote_path",
     "verify_executor_available",
 ]
 
@@ -105,34 +107,32 @@ CLI_EXIT_RECEIPT_LOST = 49
 #: OpenSSH client transport failure exit code.
 SSH_RC_TRANSPORT = 255
 
-# -- Fixed box launcher exit codes -------------------------------------------
-BOX_RC_OK = 0
-BOX_RC_USAGE = 64
-BOX_RC_COLLISION = 65
-BOX_RC_COMMIT_MISSING = 66
-BOX_RC_CHECKOUT_FAILED = 67
-BOX_RC_FORM_UNAVAILABLE = 68
-BOX_RC_LAUNCH_FAILED = 69
+# -- Fixed remote launcher exit codes ----------------------------------------
+REMOTE_RC_OK = 0
+REMOTE_RC_USAGE = 64
+REMOTE_RC_COLLISION = 65
+REMOTE_RC_COMMIT_MISSING = 66
+REMOTE_RC_CHECKOUT_FAILED = 67
+REMOTE_RC_FORM_UNAVAILABLE = 68
+REMOTE_RC_LAUNCH_FAILED = 69
 
-BOX_RC_MEANING: dict[int, str] = {
-    BOX_RC_OK: "launched",
-    BOX_RC_USAGE: "params_or_usage_invalid",
-    BOX_RC_COLLISION: "box_collision",
-    BOX_RC_COMMIT_MISSING: "candidate_commit_missing_on_box",
-    BOX_RC_CHECKOUT_FAILED: "detached_checkout_failed",
-    BOX_RC_FORM_UNAVAILABLE: "launch_form_unavailable",
-    BOX_RC_LAUNCH_FAILED: "launch_start_failed",
+REMOTE_RC_MEANING: dict[int, str] = {
+    REMOTE_RC_OK: "launched",
+    REMOTE_RC_USAGE: "params_or_usage_invalid",
+    REMOTE_RC_COLLISION: "remote_collision",
+    REMOTE_RC_COMMIT_MISSING: "candidate_commit_missing_on_remote",
+    REMOTE_RC_CHECKOUT_FAILED: "detached_checkout_failed",
+    REMOTE_RC_FORM_UNAVAILABLE: "launch_form_unavailable",
+    REMOTE_RC_LAUNCH_FAILED: "launch_start_failed",
 }
 
-#: Launch modes with an approved transport contract per channel.
-APPROVED_CHANNEL_MODES: dict[str, tuple[str, ...]] = {
-    "local_codex": ("managed_worker",),
-    "box_claude": ("orca_terminal", "box_tmux", "box_nohup"),
-    "box_codex": ("orca_terminal", "box_tmux"),
-}
-#: Box fallback forms (allowed only after the box Orca runtime is proven
-#: unavailable; the fallback reason is registered in the ledger).
-BOX_FALLBACK_MODES = ("box_tmux", "box_nohup")
+#: Known remote-family launch modes (each channel enables its own subset in
+#: ``coord-hosts.toml`` under ``[channels.<id>].launch_modes``).
+REMOTE_LAUNCH_MODES = ("orca_terminal", "remote_tmux", "remote_nohup")
+#: Known remote fallback forms (allowed only when declared in the channel's
+#: ``[channels.<id>].fallback_modes`` and after the remote Orca runtime is
+#: proven unavailable; the fallback reason is registered in the ledger).
+REMOTE_FALLBACK_MODES = ("remote_tmux", "remote_nohup")
 
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
@@ -384,7 +384,6 @@ def _single_executor(hosts_cfg: hosts.HostsConfig, kind: str) -> hosts.ExecutorB
         )
     return matches[0]
 
-
 def resolve_channel_executor(
     hosts_cfg: hosts.HostsConfig,
     *,
@@ -392,12 +391,17 @@ def resolve_channel_executor(
     mode: str,
 ) -> dict[str, Any]:
     """Bind the executor matching this channel and launch mode; refuse anything else."""
-    allowed = APPROVED_CHANNEL_MODES.get(channel)
-    if allowed is None:
-        raise CoordKitError("USAGE_ERROR", f"unsupported review channel {channel!r}")
+    ch_cfg = hosts_cfg.channels.get(channel)
+    if ch_cfg is None or not ch_cfg.launch_modes:
+        raise CoordKitError(
+            "USAGE_ERROR",
+            f"channel {channel!r} is not configured in coord-hosts.toml",
+            detail={"channel": channel, "reason": "channel_not_configured"},
+        )
+    allowed = ch_cfg.launch_modes
     if mode not in allowed:
         reason = (
-            "box_managed_worker_start_on_follows_d4"
+            "remote_managed_worker_forbidden"
             if mode == "managed_worker"
             else "mode_not_approved_for_channel"
         )
@@ -414,7 +418,7 @@ def resolve_channel_executor(
                 "reason": reason,
             },
         )
-    if channel == "local_codex":
+    if mode == "managed_worker":
         orca = _single_executor(hosts_cfg, "orca_agent")
         if _binary_stem(orca.binary_path) != "orca":
             raise CoordKitError(
@@ -427,54 +431,73 @@ def resolve_channel_executor(
             "mode": mode,
             "host": "local",
             "orca_binary": orca.binary_path,
+            "allowed_modes": allowed,
+            "fallback_modes": ch_cfg.fallback_modes,
         }
+    if mode not in REMOTE_LAUNCH_MODES:
+        raise CoordKitError(
+            "CHANNEL_MODE_FORBIDDEN",
+            f"launch mode {mode!r} has no supported transport contract",
+            detail={"channel": channel, "mode": mode, "reason": "mode_not_supported"},
+        )
 
-    orca_box = _single_executor(hosts_cfg, "orca_agent")
-    if _binary_stem(orca_box.binary_path) != "orca":
+    remote_host = hosts_cfg.hosts.get("remote")
+    if remote_host is None or not remote_host.ssh_alias:
+        raise CoordKitError(
+            "USAGE_ERROR",
+            (
+                f"remote launch mode {mode!r} for channel {channel!r} is disabled: "
+                "remote host not configured ([hosts.remote] absent)"
+            ),
+            detail={
+                "channel": channel,
+                "mode": mode,
+                "reason": "remote_host_not_configured",
+            },
+        )
+    orca_remote = _single_executor(hosts_cfg, "orca_agent")
+    if _binary_stem(orca_remote.binary_path) != "orca":
         raise CoordKitError(
             "EXECUTOR_MISMATCH",
-            f"orca_agent executor binary does not identify as orca: {orca_box.binary_path!r}",
-            detail={"channel": channel, "binary_path": orca_box.binary_path},
+            f"orca_agent executor binary does not identify as orca: {orca_remote.binary_path!r}",
+            detail={"channel": channel, "binary_path": orca_remote.binary_path},
         )
-    ssh_exec = _single_executor(hosts_cfg, "box_ssh")
+    ssh_exec = _single_executor(hosts_cfg, "remote_ssh")
     if _binary_stem(ssh_exec.binary_path) != "ssh":
         raise CoordKitError(
             "EXECUTOR_MISMATCH",
-            f"box_ssh executor binary does not identify as ssh: {ssh_exec.binary_path!r}",
+            f"remote_ssh executor binary does not identify as ssh: {ssh_exec.binary_path!r}",
             detail={"channel": channel, "binary_path": ssh_exec.binary_path},
         )
     local_host = hosts_cfg.hosts.get("local")
-    box_host = hosts_cfg.hosts.get("box")
     if local_host is None or not local_host.scp_path or _binary_stem(local_host.scp_path) != "scp":
         raise CoordKitError(
             "EXECUTOR_MISMATCH",
-            "box launch requires [hosts.local].scp_path naming scp",
+            "remote launch requires [hosts.local].scp_path naming scp",
             detail={"channel": channel},
         )
-    if box_host is None or not box_host.ssh_alias:
-        raise CoordKitError(
-            "EXECUTOR_MISMATCH",
-            "box launch requires [hosts.box].ssh_alias",
-            detail={"channel": channel},
-        )
-    if not box_host.python_path or not _SAFE_REMOTE_EXEC_PATH_RE.fullmatch(box_host.python_path):
+    if not remote_host.python_path or not _SAFE_REMOTE_EXEC_PATH_RE.fullmatch(
+        remote_host.python_path
+    ):
         raise CoordKitError(
             "EXECUTOR_MISMATCH",
             (
-                "box launch requires a safe absolute [hosts.box].python_path "
+                "remote launch requires a safe absolute [hosts.remote].python_path "
                 "(it is passed on the remote command line)"
             ),
-            detail={"channel": channel, "python_path": box_host.python_path},
+            detail={"channel": channel, "python_path": remote_host.python_path},
         )
     return {
         "channel": channel,
         "mode": mode,
-        "host": "box",
+        "host": "remote",
         "ssh_binary": ssh_exec.binary_path,
         "scp_binary": local_host.scp_path,
-        "ssh_alias": box_host.ssh_alias,
-        "box_python": box_host.python_path,
-        "orca_binary": orca_box.binary_path,
+        "ssh_alias": remote_host.ssh_alias,
+        "remote_python": remote_host.python_path,
+        "orca_binary": orca_remote.binary_path,
+        "allowed_modes": allowed,
+        "fallback_modes": ch_cfg.fallback_modes,
     }
 
 
@@ -520,13 +543,13 @@ def verify_executor_available(executor: Mapping[str, Any]) -> dict[str, Any]:
     return checked
 
 
-def probe_box_orca_runtime(
+def probe_remote_orca_runtime(
     *,
     executor: Mapping[str, Any],
     environment: str,
     runner: ProcRunner | None = None,
 ) -> dict[str, Any]:
-    """Read-only box Orca runtime probe: ``orca terminal list --environment <box> --json``."""
+    """Read-only remote Orca probe: ``orca terminal list --environment <remote> --json``."""
     argv = [
         str(executor["orca_binary"]),
         "terminal",
@@ -565,17 +588,19 @@ def probe_box_orca_runtime(
     }
 
 
-def enforce_box_mode_order(
+def enforce_remote_mode_order(
     *,
     channel: str,
     mode: str,
     orca_probe: Mapping[str, Any],
     nohup_reason: str | None,
+    fallback_modes: Sequence[str] = (),
 ) -> str | None:
-    """Enforce box mode precedence: Orca terminal first, fallback only when unavailable.
+    """Enforce remote mode precedence: Orca terminal first, fallback only when unavailable.
 
     Returns the fallback reason to register in the ledger hold (``None`` for
-    ``orca_terminal``).
+    ``orca_terminal``). Eligible fallback modes must be declared per channel in
+    ``coord-hosts.toml`` (``fallback_modes``).
     """
     available = bool(orca_probe.get("available"))
     if mode == "orca_terminal":
@@ -583,23 +608,28 @@ def enforce_box_mode_order(
             raise CoordKitError(
                 "EXECUTOR_UNAVAILABLE",
                 (
-                    f"box Orca runtime unavailable for {channel} ({orca_probe.get('reason')}); "
-                    "choose a registered fallback form explicitly (no silent fallback)"
+                    f"remote Orca runtime unavailable for {channel} "
+                    f"({orca_probe.get('reason')}); choose a registered fallback "
+                    "form explicitly (no silent fallback)"
                 ),
                 detail={"channel": channel, "mode": mode, "orca_probe": dict(orca_probe)},
             )
         return None
-    if mode not in BOX_FALLBACK_MODES:
+    if mode not in REMOTE_FALLBACK_MODES or mode not in fallback_modes:
         raise CoordKitError(
             "CHANNEL_MODE_FORBIDDEN",
-            f"mode {mode!r} is not a box form",
-            detail={"channel": channel, "mode": mode},
+            f"mode {mode!r} is not a configured remote fallback form for {channel!r}",
+            detail={
+                "channel": channel,
+                "mode": mode,
+                "fallback_modes": list(fallback_modes),
+            },
         )
     if available:
         raise CoordKitError(
             "CHANNEL_MODE_FORBIDDEN",
             (
-                f"box mode order violation: box Orca runtime is available, "
+                f"remote mode order violation: remote Orca runtime is available, "
                 f"fallback {mode!r} is forbidden for {channel}"
             ),
             detail={
@@ -609,12 +639,12 @@ def enforce_box_mode_order(
             },
         )
     reason = f"orca_terminal_unavailable:{orca_probe.get('reason')}"
-    if mode == "box_nohup":
+    if mode == "remote_nohup":
         if not nohup_reason or not nohup_reason.strip():
             raise CoordKitError(
-                "BOX_FALLBACK_CONTRACT_VIOLATION",
+                "REMOTE_FALLBACK_CONTRACT_VIOLATION",
                 (
-                    "box_nohup fallback requires a non-empty --nohup-reason "
+                    "remote_nohup fallback requires a non-empty --nohup-reason "
                     "registered in ledger"
                 ),
                 detail={"channel": channel, "mode": mode},
@@ -623,14 +653,14 @@ def enforce_box_mode_order(
     return reason
 
 
-# -- Fixed box launcher (reviewed script text) -------------------------------
+# -- Fixed remote launcher (reviewed script text) ----------------------------
 
-_BOX_PARAMS_LOADER = "\n".join(
+_REMOTE_PARAMS_LOADER = "\n".join(
     [
         'PARAMS_SH="$("$PY" - "$PARAMS_FILE" <<\'PY\'',
         "import json, shlex, sys",
         "d = json.load(open(sys.argv[1], encoding='utf-8'))",
-        "keys = ('CHANNEL', 'MODE', 'BOX_REPO', 'REVIEW_TREE', 'CANDIDATE_SHA', 'OUTBOX_DIR',",
+        "keys = ('CHANNEL', 'MODE', 'REMOTE_REPO', 'REVIEW_TREE', 'CANDIDATE_SHA', 'OUTBOX_DIR',",
         "        'SESSION', 'NOHUP_REASON', 'SELF_PATH', 'PARAMS_PATH', 'PROMPT_STAGED')",
         "for k in keys:",
         "    v = d[k]",
@@ -648,7 +678,7 @@ _BOX_PARAMS_LOADER = "\n".join(
         "print('ATT_STAGED=(' + ' '.join(shlex.quote(str(a)) for a in staged) + ')')",
         "print('ATT_NAMES=(' + ' '.join(shlex.quote(n) for n in names) + ')')",
         "PY",
-        ')" || { echo "COORDKIT_BOX params_invalid" >&2; exit 64; }',
+        ')" || { echo "COORDKIT_REMOTE params_invalid" >&2; exit 64; }',
         'eval "$PARAMS_SH"',
     ]
 )
@@ -656,7 +686,7 @@ _BOX_PARAMS_LOADER = "\n".join(
 _CLAUDE_TRUST_BLOCK = "\n".join(
     [
         '  "$PY" - "$REVIEW_TREE" <<\'PY\''
-        ' || { echo "COORDKIT_BOX trust_bind_failed" >&2; exit 69; }',
+        ' || { echo "COORDKIT_REMOTE trust_bind_failed" >&2; exit 69; }',
         "import json, os, sys",
         "tree = sys.argv[1]",
         "cfg = os.path.expanduser('~/.claude.json')",
@@ -670,7 +700,7 @@ _CLAUDE_TRUST_BLOCK = "\n".join(
     ]
 )
 
-#: Both box channels write the review process exit code exclusively to
+#: Both remote channels write the review process exit code exclusively to
 #: ``$OUTBOX_DIR/run.rc`` (single line ``RC=<n>``) so exit verification can
 #: read the remote return code over read-only SSH alongside session/PID checks.
 _CLAUDE_RUN_BLOCK = "\n".join(
@@ -693,62 +723,81 @@ _CODEX_RUN_BLOCK = "\n".join(
 )
 
 
-def build_box_launch_script(channel: str) -> str:
-    """Build the reviewed fixed ``/bin/bash`` launcher for one box channel.
+def build_remote_launch_script(
+    channel: str,
+    *,
+    allowed_modes: Sequence[str],
+) -> str:
+    """Build the reviewed fixed ``/bin/bash`` launcher for one remote channel.
 
     Actions: ``check`` (read-only detection) | ``launch`` (prepare +
     tmux/nohup start) | ``prepare`` (prepare only; the Orca managed terminal
     then runs ``run``) | ``run`` (the review process itself).
     """
-    if channel not in ("box_claude", "box_codex"):
-        raise CoordKitError("USAGE_ERROR", f"no box launcher for channel {channel!r}")
-    modes = APPROVED_CHANNEL_MODES[channel]
+    if channel not in ("remote_claude", "remote_codex"):
+        raise CoordKitError("USAGE_ERROR", f"no remote launcher for channel {channel!r}")
+    modes = tuple(allowed_modes)
+    if not modes:
+        raise CoordKitError(
+            "USAGE_ERROR",
+            f"channel {channel!r} has no configured launch modes",
+            detail={"channel": channel, "reason": "channel_not_configured"},
+        )
     mode_case = "\n".join(
-        [
-            "check_form() {",
-            '  case "$MODE" in',
-            "    orca_terminal) : ;;",
-            '    box_tmux) [ "$HAVE_TMUX" -eq 1 ]'
-            ' || { echo "COORDKIT_BOX form tmux_unavailable" >&2; exit 68; } ;;',
-        ]
+        ["check_form() {", '  case "$MODE" in']
+        + (["    orca_terminal) : ;;"] if "orca_terminal" in modes else [])
         + (
             [
-                '    box_nohup) [ "$HAVE_TMUX" -eq 0 ]'
-                ' || { echo "COORDKIT_BOX form tmux_available_nohup_forbidden" >&2; exit 68; }',
-                '               [ -n "$NOHUP_REASON" ]'
-                ' || { echo "COORDKIT_BOX form nohup_reason_missing" >&2; exit 68; } ;;',
+                '    remote_tmux) [ "$HAVE_TMUX" -eq 1 ]'
+                ' || { echo "COORDKIT_REMOTE form tmux_unavailable" >&2; exit 68; } ;;',
             ]
-            if "box_nohup" in modes
+            if "remote_tmux" in modes
             else []
         )
-        + ['    *) echo "COORDKIT_BOX mode_not_approved" >&2; exit 64 ;;', "  esac", "}"]
+        + (
+            [
+                '    remote_nohup) [ "$HAVE_TMUX" -eq 0 ]'
+                ' || { echo "COORDKIT_REMOTE form tmux_available_nohup_forbidden"'
+                ' >&2; exit 68; }',
+                '                  [ -n "$NOHUP_REASON" ]'
+                ' || { echo "COORDKIT_REMOTE form nohup_reason_missing" >&2; exit 68; } ;;',
+            ]
+            if "remote_nohup" in modes
+            else []
+        )
+        + ['    *) echo "COORDKIT_REMOTE mode_not_approved" >&2; exit 64 ;;', "  esac", "}"]
     )
-    start_cmd = "\n".join(
-        [
-            '  if [ "$MODE" = "box_tmux" ]; then',
+    start_branches: list[str] = []
+    if "remote_tmux" in modes:
+        kw = "if" if not start_branches else "elif"
+        start_branches += [
+            f'  {kw} [ "$MODE" = "remote_tmux" ]; then',
             '    tmux new-session -d -s "$SESSION" -c "$REVIEW_TREE"'
             ' /bin/bash "$SELF_PATH" run "$PARAMS_PATH" "$PY" \\',
-            '      || { echo "COORDKIT_BOX launch_failed tmux_new_session" >&2; exit 69; }',
-            '    echo "COORDKIT_LAUNCHED mode=box_tmux session=$SESSION"',
+            '      || { echo "COORDKIT_REMOTE launch_failed tmux_new_session" >&2; exit 69; }',
+            '    echo "COORDKIT_LAUNCHED mode=remote_tmux session=$SESSION"',
         ]
-        + (
-            [
-                '  elif [ "$MODE" = "box_nohup" ]; then',
-                '    nohup /bin/bash "$SELF_PATH" run "$PARAMS_PATH" "$PY" >/dev/null 2>&1 &',
-                '    echo "COORDKIT_LAUNCHED mode=box_nohup pid=$!"',
+    if "remote_nohup" in modes:
+        kw = "if" if not start_branches else "elif"
+        start_branches += [
+            f'  {kw} [ "$MODE" = "remote_nohup" ]; then',
+            '    nohup /bin/bash "$SELF_PATH" run "$PARAMS_PATH" "$PY" >/dev/null 2>&1 &',
+            '    echo "COORDKIT_LAUNCHED mode=remote_nohup pid=$!"',
+        ]
+    if start_branches:
+        start_cmd = "\n".join(
+            start_branches
+            + [
+                "  else",
+                '    echo "COORDKIT_REMOTE launch_action_not_for_mode" >&2; exit 64',
+                "  fi",
             ]
-            if "box_nohup" in modes
-            else []
         )
-        + [
-            "  else",
-            '    echo "COORDKIT_BOX launch_action_not_for_mode" >&2; exit 64',
-            "  fi",
-        ]
-    )
+    else:
+        start_cmd = '  echo "COORDKIT_REMOTE launch_action_not_for_mode" >&2; exit 64'
     lines = [
         "#!/bin/bash",
-        f"# coord-kit reviewed fixed box launcher - channel={channel}.",
+        f"# coord-kit reviewed fixed remote launcher - channel={channel}.",
         "# Exit codes: 0 ok | 64 usage | 65 collision | 66 commit missing"
         " | 67 checkout | 68 form | 69 launch.",
         "set -uo pipefail",
@@ -757,60 +806,62 @@ def build_box_launch_script(channel: str) -> str:
         'PY="${3:-}"',
         'if [ -z "$ACTION" ] || [ -z "$PARAMS_FILE" ] || [ -z "$PY" ]'
         ' || [ ! -f "$PARAMS_FILE" ]; then',
-        '  echo "COORDKIT_BOX usage" >&2; exit 64',
+        '  echo "COORDKIT_REMOTE usage" >&2; exit 64',
         "fi",
-        _BOX_PARAMS_LOADER,
-        f'[ "$CHANNEL" = "{channel}" ] || {{ echo "COORDKIT_BOX channel_mismatch" >&2; exit 64; }}',
+        _REMOTE_PARAMS_LOADER,
+        f'[ "$CHANNEL" = "{channel}" ]'
+        ' || { echo "COORDKIT_REMOTE channel_mismatch" >&2; exit 64; }',
         "HAVE_TMUX=0",
         "if command -v tmux >/dev/null 2>&1; then HAVE_TMUX=1; fi",
-        "# box-side detection: zero overwrite, zero pre-kill (existing inbox attachments included)",
+        "# remote-side detection: zero overwrite, zero pre-kill"
+        " (existing inbox attachments included)",
         "detect() {",
         '  if [ "${#CANDIDATE_SHA}" -ne 40 ] || [ -n "${CANDIDATE_SHA//[0-9a-f]/}" ]; then'
-        ' echo "COORDKIT_BOX bad_sha" >&2; exit 64; fi',
+        ' echo "COORDKIT_REMOTE bad_sha" >&2; exit 64; fi',
         '  if [ -e "$REVIEW_TREE" ] || [ -L "$REVIEW_TREE" ]; then'
-        ' echo "COORDKIT_BOX collision review_tree_exists" >&2; exit 65; fi',
+        ' echo "COORDKIT_REMOTE collision review_tree_exists" >&2; exit 65; fi',
         '  if [ -L "$OUTBOX_DIR" ] || { [ -e "$OUTBOX_DIR" ] && [ ! -d "$OUTBOX_DIR" ]; }; then'
-        ' echo "COORDKIT_BOX collision outbox_not_dir" >&2; exit 65; fi',
+        ' echo "COORDKIT_REMOTE collision outbox_not_dir" >&2; exit 65; fi',
         '  for f in "$OUTBOX_DIR"/run.log "$OUTBOX_DIR"/run.rc "$OUTBOX_DIR"/VERDICT*'
         ' "$OUTBOX_DIR"/REVIEW* "$OUTBOX_DIR"/prompt.txt "$OUTBOX_DIR"/inbox'
         ' "$OUTBOX_DIR"/.launch-reservation; do',
         '    if [ -e "$f" ] || [ -L "$f" ]; then'
-        ' echo "COORDKIT_BOX collision outbox_artifacts_exist" >&2; exit 65; fi',
+        ' echo "COORDKIT_REMOTE collision outbox_artifacts_exist" >&2; exit 65; fi',
         "  done",
         '  if [ "$HAVE_TMUX" -eq 1 ] && tmux has-session -t "=$SESSION" 2>/dev/null; then',
-        '    echo "COORDKIT_BOX collision session_exists" >&2; exit 65',
+        '    echo "COORDKIT_REMOTE collision session_exists" >&2; exit 65',
         "  fi",
         "}",
         mode_case,
         "place_new() {  # exclusive create: never overwrites an existing file",
         '  ( set -o noclobber; cat -- "$1" > "$2" ) 2>/dev/null'
-        ' || { echo "COORDKIT_BOX collision placement_exists $2" >&2; exit 65; }',
+        ' || { echo "COORDKIT_REMOTE collision placement_exists $2" >&2; exit 65; }',
         '  rm -f -- "$1"',
         "}",
         "prepare() {",
         "  detect",
         "  check_form",
-        '  git -C "$BOX_REPO" cat-file -e "${CANDIDATE_SHA}^{commit}" 2>/dev/null'
-        ' || { echo "COORDKIT_BOX commit_missing" >&2; exit 66; }',
+        '  git -C "$REMOTE_REPO" cat-file -e "${CANDIDATE_SHA}^{commit}" 2>/dev/null'
+        ' || { echo "COORDKIT_REMOTE commit_missing" >&2; exit 66; }',
         '  mkdir -p -- "$OUTBOX_DIR"'
-        ' || { echo "COORDKIT_BOX outbox_prepare_failed" >&2; exit 69; }',
+        ' || { echo "COORDKIT_REMOTE outbox_prepare_failed" >&2; exit 69; }',
         '  ( set -o noclobber; : > "$OUTBOX_DIR/.launch-reservation" ) 2>/dev/null \\',
-        '    || { echo "COORDKIT_BOX collision reservation_race" >&2; exit 65; }',
-        '  git -C "$BOX_REPO" worktree add --detach "$REVIEW_TREE" "$CANDIDATE_SHA"'
+        '    || { echo "COORDKIT_REMOTE collision reservation_race" >&2; exit 65; }',
+        '  git -C "$REMOTE_REPO" worktree add --detach "$REVIEW_TREE" "$CANDIDATE_SHA"'
         " >/dev/null 2>&1 \\",
-        '    || { echo "COORDKIT_BOX checkout_failed" >&2; exit 67; }',
+        '    || { echo "COORDKIT_REMOTE checkout_failed" >&2; exit 67; }',
         '  HEAD_NOW="$(git -C "$REVIEW_TREE" rev-parse HEAD 2>/dev/null)"',
         '  [ "$HEAD_NOW" = "$CANDIDATE_SHA" ]'
-        ' || { echo "COORDKIT_BOX checkout_head_mismatch" >&2; exit 67; }',
+        ' || { echo "COORDKIT_REMOTE checkout_head_mismatch" >&2; exit 67; }',
         '  place_new "$PROMPT_STAGED" "$OUTBOX_DIR/prompt.txt"',
         '  if [ "${#ATT_STAGED[@]}" -gt 0 ]; then',
         '    mkdir -- "$OUTBOX_DIR/inbox" 2>/dev/null'
-        ' || { echo "COORDKIT_BOX collision inbox_exists" >&2; exit 65; }',
+        ' || { echo "COORDKIT_REMOTE collision inbox_exists" >&2; exit 65; }',
         '    for i in "${!ATT_STAGED[@]}"; do'
         ' place_new "${ATT_STAGED[$i]}" "$OUTBOX_DIR/inbox/${ATT_NAMES[$i]}"; done',
         "  fi",
     ]
-    if channel == "box_claude":
+    if channel == "remote_claude":
         lines.append(_CLAUDE_TRUST_BLOCK)
     lines += [
         "}",
@@ -822,7 +873,7 @@ def build_box_launch_script(channel: str) -> str:
         "  exit 0 ;;",
         "prepare)",
         '  [ "$MODE" = "orca_terminal" ]'
-        ' || { echo "COORDKIT_BOX prepare_action_not_for_mode" >&2; exit 64; }',
+        ' || { echo "COORDKIT_REMOTE prepare_action_not_for_mode" >&2; exit 64; }',
         "  prepare",
         '  echo "COORDKIT_PREPARED mode=orca_terminal"',
         "  exit 0 ;;",
@@ -832,10 +883,10 @@ def build_box_launch_script(channel: str) -> str:
         "  exit 0 ;;",
         "run)",
         '  cd "$REVIEW_TREE" || exit 69',
-        _CLAUDE_RUN_BLOCK if channel == "box_claude" else _CODEX_RUN_BLOCK,
+        _CLAUDE_RUN_BLOCK if channel == "remote_claude" else _CODEX_RUN_BLOCK,
         " ;;",
         "*)",
-        '  echo "COORDKIT_BOX usage" >&2; exit 64 ;;',
+        '  echo "COORDKIT_REMOTE usage" >&2; exit 64 ;;',
         "esac",
         "",
     ]
@@ -856,8 +907,8 @@ def remote_staging_prefix(request_key: str) -> str:
     return "/tmp/coordkit-" + hashlib.sha256(request_key.encode("utf-8")).hexdigest()[:20]
 
 
-def validate_remote_box_path(value: str, *, label: str) -> str:
-    """Validate that a remote box path is an absolute single-line POSIX path."""
+def validate_remote_path(value: str, *, label: str) -> str:
+    """Validate that a remote path is an absolute single-line POSIX path."""
     if (
         not isinstance(value, str)
         or not value.startswith("/")
@@ -865,7 +916,7 @@ def validate_remote_box_path(value: str, *, label: str) -> str:
     ):
         raise CoordKitError(
             "INVALID_INPUT",
-            f"{label} must be an absolute POSIX box path without control chars: {value!r}",
+            f"{label} must be an absolute POSIX remote path without control chars: {value!r}",
         )
     if "/../" in value + "/" or value.rstrip("/") == "":
         raise CoordKitError(
@@ -883,13 +934,13 @@ def default_tmux_session(request_key: str) -> str:
     return "ckrv-" + hashlib.sha256(request_key.encode("utf-8")).hexdigest()[:16]
 
 
-def _box_params(
+def _remote_params(
     *,
     channel: str,
     mode: str,
-    box_repo: str,
+    remote_repo: str,
     review_tree: str,
-    box_outbox_dir: str,
+    remote_outbox_dir: str,
     session: str,
     nohup_reason: str | None,
     candidate_sha: str,
@@ -902,10 +953,10 @@ def _box_params(
     return {
         "CHANNEL": channel,
         "MODE": mode,
-        "BOX_REPO": validate_remote_box_path(box_repo, label="--box-repo"),
-        "REVIEW_TREE": validate_remote_box_path(review_tree, label="--review-tree"),
+        "REMOTE_REPO": validate_remote_path(remote_repo, label="--remote-repo"),
+        "REVIEW_TREE": validate_remote_path(review_tree, label="--review-tree"),
         "CANDIDATE_SHA": candidate_sha,
-        "OUTBOX_DIR": validate_remote_box_path(box_outbox_dir, label="--box-outbox-dir"),
+        "OUTBOX_DIR": validate_remote_path(remote_outbox_dir, label="--remote-outbox-dir"),
         "SESSION": session,
         "NOHUP_REASON": nohup_reason or "",
         "SELF_PATH": remote_script,
@@ -916,13 +967,15 @@ def _box_params(
     }
 
 
-def _validate_box_basics(
+def _validate_remote_basics(
     executor: Mapping[str, Any],
     candidate_sha: str,
     session: str,
     mode: str,
     channel: str,
-) -> str:
+    *,
+    allowed_modes: Sequence[str] | None = None,
+) -> tuple[str, tuple[str, ...]]:
     if not _HEX40_RE.fullmatch(candidate_sha):
         raise CoordKitError(
             "INVALID_GIT_REF",
@@ -933,11 +986,22 @@ def _validate_box_basics(
             "INVALID_INPUT",
             f"tmux session name must match {_SAFE_SESSION_RE.pattern}: {session!r}",
         )
-    if mode not in APPROVED_CHANNEL_MODES.get(channel, ()):
+    modes = (
+        tuple(allowed_modes)
+        if allowed_modes is not None
+        else tuple(executor.get("allowed_modes") or ())
+    )
+    if not modes:
+        raise CoordKitError(
+            "USAGE_ERROR",
+            f"channel {channel!r} is not configured in coord-hosts.toml",
+            detail={"channel": channel, "reason": "channel_not_configured"},
+        )
+    if mode not in modes:
         raise CoordKitError(
             "CHANNEL_MODE_FORBIDDEN",
             f"mode {mode!r} not approved for {channel!r}",
-            detail={"channel": channel, "mode": mode},
+            detail={"channel": channel, "mode": mode, "allowed_modes": list(modes)},
         )
     alias = str(executor["ssh_alias"])
     if not _SAFE_TOKEN_RE.fullmatch(alias):
@@ -945,7 +1009,7 @@ def _validate_box_basics(
             "EXECUTOR_MISMATCH",
             f"ssh alias is not a safe token: {alias!r}",
         )
-    return alias
+    return alias, modes
 
 
 def _ssh_launcher_argv(
@@ -966,7 +1030,7 @@ def _ssh_launcher_argv(
         remote_script,
         action,
         remote_params,
-        str(executor["box_python"]),
+        str(executor["remote_python"]),
     ]
     for tok in argv[5:]:
         if not (_SAFE_TOKEN_RE.fullmatch(tok) or _SAFE_REMOTE_EXEC_PATH_RE.fullmatch(tok)):
@@ -982,35 +1046,43 @@ def _scp_argv(executor: Mapping[str, Any], alias: str, src: str, dst: str) -> li
     return [str(executor["scp_binary"]), *scp_opts, normalize_scp_local_path(src), f"{alias}:{dst}"]
 
 
-def prepare_box_check_plan(
+def prepare_remote_check_plan(
     *,
     executor: Mapping[str, Any],
     local_staging_dir: Path,
     request_key: str,
     channel: str,
     mode: str,
-    box_repo: str,
+    remote_repo: str,
     review_tree: str,
-    box_outbox_dir: str,
+    remote_outbox_dir: str,
     session: str,
     nohup_reason: str | None,
     candidate_sha: str,
+    allowed_modes: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Prepare read-only box detection before any reservation or ledger hold.
+    """Prepare read-only remote detection before any reservation or ledger hold.
 
     Transfers only the reviewed launcher and a check params file; the remote
     ``check`` action creates nothing.
     """
-    alias = _validate_box_basics(executor, candidate_sha, session, mode, channel)
+    alias, modes = _validate_remote_basics(
+        executor,
+        candidate_sha,
+        session,
+        mode,
+        channel,
+        allowed_modes=allowed_modes,
+    )
     prefix = remote_staging_prefix(request_key)
     remote_script, remote_check = f"{prefix}-launch.sh", f"{prefix}-check.json"
-    script_text = build_box_launch_script(channel)
-    params = _box_params(
+    script_text = build_remote_launch_script(channel, allowed_modes=modes)
+    params = _remote_params(
         channel=channel,
         mode=mode,
-        box_repo=box_repo,
+        remote_repo=remote_repo,
         review_tree=review_tree,
-        box_outbox_dir=box_outbox_dir,
+        remote_outbox_dir=remote_outbox_dir,
         session=session,
         nohup_reason=nohup_reason,
         candidate_sha=candidate_sha,
@@ -1037,12 +1109,12 @@ def prepare_box_check_plan(
     }
 
 
-def execute_box_check(
+def execute_remote_check(
     plan: Mapping[str, Any],
     *,
     runner: ProcRunner | None = None,
 ) -> dict[str, Any]:
-    """Run read-only box detection.
+    """Run read-only remote detection.
 
     Returns ``{status: clear|collision|rejected|transport_failed|unknown, ...}``
     with ``captures`` holding raw runner-boundary byte samples for each check
@@ -1163,15 +1235,20 @@ def execute_box_check(
     err = _decode(proc.stderr)[-400:]
     findings, obs = _marker_findings(proc.stdout, invocation="ssh-check", rc=proc.returncode)
     roles = {d.role for d in obs.declarations}
-    if proc.returncode == BOX_RC_OK:
+    if proc.returncode == REMOTE_RC_OK:
         # Full-stdout check verdict: stdout must contain exclusively the CHECK
-        # marker; other action markers, corrupt lines, COORDKIT_BOX lines, or
-        # stray log noise never clear.
+        # marker; other action markers, corrupt lines, COORDKIT_REMOTE lines,
+        # or stray log noise never clear.
         if roles == {_ev.MARKER_CHECK}:
             return {"status": "clear", "steps": steps, "captures": captures}
         if _ev.MARKER_CHECK not in roles:
             reason = "check_marker_missing"
-        elif roles & {_ev.MARKER_PREPARED, _ev.MARKER_LAUNCHED, _ev.MARKER_CORRUPT, _ev.MARKER_BOX}:
+        elif roles & {
+            _ev.MARKER_PREPARED,
+            _ev.MARKER_LAUNCHED,
+            _ev.MARKER_CORRUPT,
+            _ev.MARKER_REMOTE,
+        }:
             reason = "check_marker_not_exclusive"
         else:
             reason = "check_marker_noise"
@@ -1184,13 +1261,13 @@ def execute_box_check(
             "steps": steps,
             "captures": captures,
         }
-    if proc.returncode == BOX_RC_COLLISION:
+    if proc.returncode == REMOTE_RC_COLLISION:
         return {"status": "collision", "stderr": err, "steps": steps, "captures": captures}
-    if proc.returncode in (BOX_RC_USAGE, BOX_RC_FORM_UNAVAILABLE):
+    if proc.returncode in (REMOTE_RC_USAGE, REMOTE_RC_FORM_UNAVAILABLE):
         return {
             "status": "rejected",
             "rc": proc.returncode,
-            "box_rc_meaning": BOX_RC_MEANING[proc.returncode],
+            "remote_rc_meaning": REMOTE_RC_MEANING[proc.returncode],
             "stderr": err,
             "steps": steps,
             "captures": captures,
@@ -1204,38 +1281,46 @@ def execute_box_check(
     }
 
 
-def prepare_box_transfer_plan(
+def prepare_remote_transfer_plan(
     *,
     executor: Mapping[str, Any],
     local_staging_dir: Path,
     request_key: str,
     channel: str,
     mode: str,
-    box_repo: str,
+    remote_repo: str,
     review_tree: str,
-    box_outbox_dir: str,
+    remote_outbox_dir: str,
     session: str,
     nohup_reason: str | None,
     candidate_sha: str,
     material_bytes: bytes,
     attachments: Sequence[Mapping[str, Any]],
-    box_environment: str | None = None,
+    remote_environment: str | None = None,
+    allowed_modes: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Stage the fixed script, params, material, and attachments; emit strict argv lists."""
-    alias = _validate_box_basics(executor, candidate_sha, session, mode, channel)
+    alias, modes = _validate_remote_basics(
+        executor,
+        candidate_sha,
+        session,
+        mode,
+        channel,
+        allowed_modes=allowed_modes,
+    )
     prefix = remote_staging_prefix(request_key)
     remote_script = f"{prefix}-launch.sh"
     remote_params = f"{prefix}-params.json"
     remote_prompt = f"{prefix}-prompt.txt"
     remote_atts = [f"{prefix}-att{i}.bin" for i in range(len(attachments))]
 
-    script_text = build_box_launch_script(channel)
-    params = _box_params(
+    script_text = build_remote_launch_script(channel, allowed_modes=modes)
+    params = _remote_params(
         channel=channel,
         mode=mode,
-        box_repo=box_repo,
+        remote_repo=remote_repo,
         review_tree=review_tree,
-        box_outbox_dir=box_outbox_dir,
+        remote_outbox_dir=remote_outbox_dir,
         session=session,
         nohup_reason=nohup_reason,
         candidate_sha=candidate_sha,
@@ -1267,24 +1352,30 @@ def prepare_box_transfer_plan(
     ssh_exec_argv = _ssh_launcher_argv(executor, alias, remote_script, action, remote_params)
     orca_terminal_argv: list[str] | None = None
     if mode == "orca_terminal":
-        if not box_environment or not _SAFE_TOKEN_RE.fullmatch(box_environment):
+        if not remote_environment or not _SAFE_TOKEN_RE.fullmatch(remote_environment):
             raise CoordKitError(
                 "EXECUTOR_MISMATCH",
-                f"orca_terminal requires a safe box environment name: {box_environment!r}",
+                f"orca_terminal requires a safe remote environment name: {remote_environment!r}",
             )
         orca_terminal_argv = [
             str(executor["orca_binary"]),
             "terminal",
             "create",
             "--environment",
-            box_environment,
+            remote_environment,
             "--worktree",
             f"path:{params['REVIEW_TREE']}",
             "--title",
             session,
             "--command",
             " ".join(
-                ["/bin/bash", remote_script, "run", remote_params, str(executor["box_python"])]
+                [
+                    "/bin/bash",
+                    remote_script,
+                    "run",
+                    remote_params,
+                    str(executor["remote_python"]),
+                ]
             ),
             "--json",
         ]
@@ -1298,7 +1389,7 @@ def prepare_box_transfer_plan(
         "scp_argvs": scp_argvs,
         "ssh_exec_argv": ssh_exec_argv,
         "orca_terminal_argv": orca_terminal_argv,
-        "box_environment": box_environment,
+        "remote_environment": remote_environment,
         "mode": mode,
         "session": session,
         "ssh_alias": alias,
@@ -1415,7 +1506,7 @@ def _marker_findings(
     invocation: str,
     rc: int | None,
     attempt_ref: str = "",
-    site: str = "box",
+    site: str = "remote",
 ) -> tuple["_evr.Findings", _ev.Observation]:
     """Reconcile a full-stdout SSH marker stream (mixed/conflicting/corrupt lines)."""
     payload = stdout if stdout is not None else ""
@@ -1780,7 +1871,7 @@ def _run_orca_terminal_create(
         rc,
         out_bytes,
         invocation="terminal-create",
-        site=str(plan.get("box_environment") or "box"),
+        site=str(plan.get("remote_environment") or "remote"),
     )
     summary = _evidence_summary(findings)
     structural = _structural_invalids(findings, ignore_handle_typing=True)
@@ -1814,11 +1905,11 @@ def _run_orca_terminal_create(
                 handle={
                     "kind": "orca_terminal",
                     "terminal": handle,
-                    "environment": plan["box_environment"],
+                    "environment": plan["remote_environment"],
                     "session": plan["session"],
                 },
                 detail={
-                    "box_rc_meaning": "launched",
+                    "remote_rc_meaning": "launched",
                     "response": _json_or_none(out_txt),
                     **summary,
                 },
@@ -1898,7 +1989,9 @@ def _terminal_handle_of(doc: Any) -> str | None:
     return vals[0].value if vals else None
 
 
-def execute_box_plan(plan: Mapping[str, Any], *, runner: ProcRunner | None = None) -> LaunchOutcome:
+def execute_remote_plan(
+    plan: Mapping[str, Any], *, runner: ProcRunner | None = None
+) -> LaunchOutcome:
     """Transfer staged files with scp, run the fixed launcher over ssh once,
     then (for ``orca_terminal``) open the Orca managed terminal once.
 
@@ -2026,8 +2119,8 @@ def execute_box_plan(plan: Mapping[str, Any], *, runner: ProcRunner | None = Non
     steps.append({"argv": ssh_argv, "rc": rc})
     out_txt = _decode(proc.stdout)
     err_txt = _decode(proc.stderr)
-    meaning = BOX_RC_MEANING.get(rc)
-    if rc == BOX_RC_OK:
+    meaning = REMOTE_RC_MEANING.get(rc)
+    if rc == REMOTE_RC_OK:
         findings, obs = _marker_findings(proc.stdout, invocation="ssh-launch", rc=rc)
         summary = _evidence_summary(findings)
         roles = {d.role for d in obs.declarations}
@@ -2088,7 +2181,7 @@ def execute_box_plan(plan: Mapping[str, Any], *, runner: ProcRunner | None = Non
                 handle=None,
                 detail={
                     "reason": "ssh_mutual_exclusion",
-                    "box_rc_meaning": meaning,
+                    "remote_rc_meaning": meaning,
                     "launch_stdout": out_txt,
                     **summary,
                 },
@@ -2106,29 +2199,29 @@ def execute_box_plan(plan: Mapping[str, Any], *, runner: ProcRunner | None = Non
             "launched",
             rc,
             handle=handle,
-            detail={"box_rc_meaning": meaning, "launch_stdout": out_txt, **summary},
+            detail={"remote_rc_meaning": meaning, "launch_stdout": out_txt, **summary},
             steps=steps,
             captures=captures,
         )
-    if rc == BOX_RC_COLLISION:
+    if rc == REMOTE_RC_COLLISION:
         return LaunchOutcome(
             "collision",
             rc,
-            detail={"box_rc_meaning": meaning, "stderr": err_txt[-400:]},
+            detail={"remote_rc_meaning": meaning, "stderr": err_txt[-400:]},
             steps=steps,
             captures=captures,
         )
     if rc in (
-        BOX_RC_USAGE,
-        BOX_RC_COMMIT_MISSING,
-        BOX_RC_CHECKOUT_FAILED,
-        BOX_RC_FORM_UNAVAILABLE,
-        BOX_RC_LAUNCH_FAILED,
+        REMOTE_RC_USAGE,
+        REMOTE_RC_COMMIT_MISSING,
+        REMOTE_RC_CHECKOUT_FAILED,
+        REMOTE_RC_FORM_UNAVAILABLE,
+        REMOTE_RC_LAUNCH_FAILED,
     ):
         return LaunchOutcome(
             "rejected",
             rc,
-            detail={"box_rc_meaning": meaning, "stderr": err_txt[-400:]},
+            detail={"remote_rc_meaning": meaning, "stderr": err_txt[-400:]},
             steps=steps,
             captures=captures,
         )
@@ -2176,7 +2269,7 @@ def _ssh_probe_state(rc: int, argv: list[str]) -> dict[str, Any] | None:
 _TMUX_OWNERSHIP_FORMAT = "'#{session_name}|#{pane_start_command}'"
 
 
-def probe_box_session(
+def probe_remote_session(
     *,
     executor: Mapping[str, Any],
     session: str,
@@ -2232,7 +2325,7 @@ def probe_box_session(
     }
 
 
-def probe_box_pid(
+def probe_remote_pid(
     *,
     executor: Mapping[str, Any],
     pid: str,

@@ -92,11 +92,11 @@ ACTIONS = (ACTION_BIND, ACTION_SYNC, ACTION_VERIFY_EXIT, ACTION_HARVEST,
 #: requirements().
 READER_PRODUCERS: Mapping[str, str] = {
     "R01": "launch_review_stage", "R02": "hold", "R03": "managed", "R03a": "managed",
-    "R03b": "box", "R03c": "managed", "R03d": "managed", "R03e": "box", "R04": "recover",
+    "R03b": "remote", "R03c": "managed", "R03d": "managed", "R03e": "remote", "R04": "recover",
     "R05": "query", "R05a": "query",
     "R05b": "query", "R05c": "query", "R05d": "query", "R06a": "ledger", "R06b": "ledger",
     "R06c": "ledger", "R07a": "harvest_gates", "R07b": "finish_gates", "R07c": "capacity",
-    "R07d": "gate_outbound", "R07e": "status", "R08": "box_probe", "R09": "parity",
+    "R07d": "gate_outbound", "R07e": "status", "R08": "remote_probe", "R09": "parity",
     "R10a": "janitor", "R10b": "janitor", "R10c": "janitor", "R10": "janitor",
     "R11": "janitor", "R11b": "janitor", "R12a": "janitor", "R12b": "janitor",
     "R13": "auto", "R13a": "auto", "R14": "auto", "R15": "cutover",
