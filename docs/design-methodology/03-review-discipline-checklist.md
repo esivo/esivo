@@ -120,9 +120,10 @@ blocks and scripts for these traps:
 - **`pgrep -f`, `pgrep -fc`, `pkill -f`**:
   - *Trap*: Matches the remote `bash -c` wrapper itself (permanent false
     "alive") or kills the caller shell.
-  - *Replacement*: Use an `RC=` exit sentinel in `run.log`; pass nonces via
-    `stdin` to a probe script filtering its own PID; kill by verified numeric
-    PID.
+  - *Replacement*: Have the wrapper write an independent, attempt-specific
+    completion record outside the agent output stream after exit; pass nonces
+    via `stdin` to a probe script filtering its own PID; kill by verified
+    numeric PID.
 - **Periodic `ssh` without an idle-skip or `cooling` guard**:
   - *Trap*: Wakes auto-pausing remote hosts on every tick, exhausting
     active-time caps into cooldown lockouts.
@@ -160,8 +161,9 @@ blocks and scripts for these traps:
 - **`exists(verdict)` as harvest trigger**:
   - *Trap*: Harvests half-written files, stale attempts, or verdicts from
     still-running sessions.
-  - *Replacement*: Require final-line sentinel + matching `NONCE` + `RC=` exit
-    line + minimum evidence check.
+  - *Replacement*: Require final-line sentinel + matching `NONCE` +
+    independent attempt-specific completion record (with no live attempt
+    process) + minimum evidence check.
 - **Direct overwrite of generated handoff files**:
   - *Trap*: Readers see partial files, and manual edits get silently clobbered.
   - *Replacement*: Check previous hash (archive manual edits + alert), write

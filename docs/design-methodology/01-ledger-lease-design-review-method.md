@@ -50,23 +50,32 @@ three structural flaws that turn a ledger into a hazard.
      checks. Mark missing rows `vanished` (or set `gone_at`); never `DELETE`.
      Reject the whole batch on error or failed sanity checks.
 
-3. **Inline SQL rules stored in mutable DB rows.**
-   - *Failure mode*: A typo in a column name or enum literal returns zero rows
-     and reads as "no violation" (false green). Rules live outside version
-     control, bypass code review, and cannot be tested.
-   - *Required design*: Store checks in a named registry committed to Git. The
-     `rules` table holds only metadata and a `check_id`. Run checks on a
-     read-only connection and require positive-injection tests for every check.
+3. **Executable SQL predicates stored as mutable table data.**
+   - *Failure mode*: Storing raw query text inside database rows detaches audit
+     logic from source control, code review, and automated CI tests. Mistakes
+     then surface only at runtime in two distinct ways: referencing an unknown
+     column or renamed table raises a SQLite execution error during a live
+     poll, whereas mistyping a string literal (such as an enum status value) or
+     inverting a predicate executes cleanly and returns zero rows, silently
+     masking real defects as healthy state.
+   - *Required design*: Keep every check implementation in versioned source
+     code indexed by a stable identifier, and restrict the `rules` table to
+     declarative attributes (enable flag, severity, thresholds, and `check_id`).
+     Evaluate all checks over a read-only connection, and require a unit test
+     per check that seeds a deliberate defect and verifies detection.
 
 ### Snapshot sanity and monotonic barriers
 
 For every mirrored external source, verify three invariants:
 
-1. **Completeness proof**: Non-zero exit codes, timeouts, or unparseable output
-   record `collect_failed` and apply nothing. If the previous snapshot showed
-   `N > 0` active records and the new snapshot shows `0`, require positive
-   reachability proof (such as an export header or version check) or reject the
-   batch as `rejected_sanity`.
+1. **Collection integrity and empty-drop guard**: Any transport failure,
+   timeout, malformed payload, or non-zero exit status aborts ingestion for
+   that source and records `collect_failed` without mutating mirror rows. Even
+   when a probe exits cleanly, a sudden drop from a populated prior state to an
+   empty dataset must not be trusted blindly: accept zero entries only when
+   accompanied by independent confirmation that the upstream service responded
+   validly (such as a structured metadata envelope or a companion version
+   probe); otherwise quarantine the batch as `rejected_sanity`.
 2. **Monotonic barrier**: Apply a snapshot only if
    `collected_at > last_applied_collected_at` for that source. This stops a
    delayed run resumed after host sleep from overwriting newer state.
@@ -112,37 +121,49 @@ and a quota probe shows the primary's pool is exhausted. That signal is unsafe:
 
 ### Role leases and fencing epochs
 
-Replace prose heartbeat lines with a `lease` table holding named roles (such as
-`coordinator` and `reconciler`) with a monotonic integer `epoch`:
+Replace prose heartbeat lines with a dedicated role-lease table that pairs each
+exclusive role (such as `coordinator` or `reconciler`) with an owner identity,
+a monotonic fencing epoch, and a bounded lease window. For example:
 
 ```sql
-CREATE TABLE lease (
-  name        TEXT PRIMARY KEY CHECK (name IN ('coordinator', 'reconciler')),
-  holder      TEXT NOT NULL,
-  epoch       INTEGER NOT NULL,
-  acquired_at TEXT NOT NULL,
-  renewed_at  TEXT NOT NULL,
-  expires_at  TEXT NOT NULL
+CREATE TABLE role_leases (
+  role_key         TEXT PRIMARY KEY
+                   CHECK (role_key IN ('coordinator', 'reconciler')),
+  owner_id         TEXT NOT NULL CHECK (length(owner_id) > 0),
+  fencing_epoch    INTEGER NOT NULL CHECK (fencing_epoch >= 1),
+  granted_at_utc   TEXT NOT NULL,
+  heartbeat_at_utc TEXT NOT NULL,
+  lease_until_utc  TEXT NOT NULL,
+  transfer_reason  TEXT,
+  CHECK (heartbeat_at_utc >= granted_at_utc),
+  CHECK (lease_until_utc > heartbeat_at_utc)
 ) STRICT;
 ```
 
 Verify four lease rules in the design:
 
 1. **Explicit actor and epoch fencing**: Every mutating coordinator CLI command
-   accepts an actor identity and verifies `(holder, epoch)` inside the same
-   `BEGIN IMMEDIATE` transaction that performs the write.
+   passes both its actor identity and the `fencing_epoch` it holds, and
+   verifies both `(owner_id, fencing_epoch)` inside the same `BEGIN IMMEDIATE`
+   transaction that performs the write. Checking the owner alone is unsafe
+   because an A -> B -> A failover sequence returns ownership to A while
+   leaving A's pre-failover commands stale.
 2. **Renewal as the heartbeat**: Each coordinator heartbeat turn begins by
-   calling `lease renew`, replacing manual edits to a `last-seen` text line.
+   calling `lease renew` with its current `(owner_id, fencing_epoch)`,
+   replacing manual edits to a `last-seen` text line.
 3. **Transactional takeover**: `lease takeover --as <B> --evidence <reason>`
-   succeeds only when `expires_at < now`, atomically transferring `holder` and
-   incrementing `epoch`. Voluntary transfer uses `lease handover`. When a
-   resumed Coordinator A attempts its next renewal or write, fencing rejects it
-   and forces it into read-only mode.
-4. **Reconciler lock-free collection**: The reconciler acquires
-   `lease('reconciler')`, releases all DB locks during slow external probes,
-   and re-checks lease ownership at the start of its short apply transaction.
-   If the lease expired during host sleep and another run took over, the late
-   run records `fenced_out` and discards its stale batch.
+   succeeds only when `lease_until_utc < now`, atomically transferring
+   `owner_id`, incrementing `fencing_epoch`, and recording `transfer_reason`.
+   Voluntary transfer uses `lease handover`, which likewise increments
+   `fencing_epoch`. When a resumed Coordinator A attempts its next renewal or
+   write with its pre-failover epoch, fencing rejects it and forces it into
+   read-only mode.
+4. **Reconciler lock-free collection**: The reconciler acquires the
+   `reconciler` role lease (receiving a fresh `fencing_epoch`), releases all DB
+   locks during slow external probes, and re-checks both `owner_id` and
+   `fencing_epoch` at the start of its short apply transaction. If the lease
+   expired during host sleep and another run took over, the late run records
+   `fenced_out` and discards its stale batch.
 
 ### Single-owner-per-table discipline
 
@@ -156,8 +177,8 @@ has exactly one logical owner:
 - **Mirror tables** (`sync_runs`, `hosts`, `dispatches`, `terminals`,
   `inbox_pending`, `host_procs`, `tree_activity`): owned exclusively by the
   reconciler.
-- **Shared tables**: `lease`, `violations`, and append-only `events` (with
-  `AUTOINCREMENT` integer primary keys, never timestamp primary keys, and
+- **Shared tables**: `role_leases`, `violations`, and append-only `events`
+  (with `AUTOINCREMENT` integer primary keys, never timestamp primary keys, and
   triggers blocking `UPDATE` and `DELETE`). Every state mutation must append an
   event in the same transaction.
 
@@ -203,7 +224,7 @@ Verify SQLite operational hygiene for this split:
 - Check `meta.schema_version` at startup and refuse to run on mismatch rather
   than silently auto-migrating. Schedule daily `VACUUM INTO` backups.
 
-## 5. Intent logs, action welding, and generated handoffs
+## 5. Intent logs, coupled action wrappers, and generated handoffs
 
 Two human/LLM realities must be engineered around rather than wished away:
 
@@ -214,12 +235,14 @@ Two human/LLM realities must be engineered around rather than wished away:
    the action, then commit `done` or `failed`. On startup, reconcile aged
    `intent` rows against live external truth. Never auto-retry destructive
    operations.
-2. **Forgotten manual bookkeeping**: An LLM coordinator whose context compacts
-   will forget optional ledger-recording commands. Weld bookkeeping into the
-   action wrapper itself: the dispatch command generates the attempt nonce,
-   records the intent, updates the ledger, and launches the worker. Pair this
-   with reverse orphan scans that flag running agent processes carrying no
-   registered nonce.
+2. **Skipped out-of-band recording**: Relying on an agent to call a separate
+   bookkeeping command before or after launching work breaks down as soon as
+   context compaction, retries, or operator shortcuts drop the extra step. Make
+   ledger updates an unavoidable part of the execution path: expose a single
+   dispatch entrypoint that mints the attempt nonce, logs the intent, persists
+   the assignment, and starts the worker in one flow. Backstop this entrypoint
+   with periodic process-table audits that alert on any live worker lacking a
+   corresponding ledger nonce.
 
 ### Reviewing generated handoff documents
 
@@ -230,10 +253,12 @@ prerequisites before cutting over from hand-edited status files:
    document into versioned documentation so regeneration never erases policy.
 2. **Migrate external monitors**: Any standby coordinator or watchdog that
    previously scraped the handoff file must switch to `lease status --json`.
-3. **Separate human judgment prose**: Put open design questions and decision
-   context in a separate hand-edited notes file linked from the footer. Avoid
-   "preserved manual blocks" inside generated files, which reintroduce fragile
-   regex patching.
+3. **Keep editorial notes in a separate file**: Machine-generated status views
+   and free-form engineering commentary have incompatible lifecycles and should
+   not share a file. Maintain open design decisions, rationale, and operator
+   notes in a dedicated human-maintained document referenced from the generated
+   report, rather than carving editable marker regions into generated output
+   and splicing them back with pattern matching.
 4. **Deterministic rendering with a freshness header**: Keep all timestamps in
    a single top header alongside per-source freshness ages and host-suspension
    warnings. The body must sort deterministically so unchanged state produces

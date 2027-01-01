@@ -14,17 +14,19 @@ or equivalent), and a hard runtime cap shorter than its polling interval.
 Structure every run into four distinct phases:
 
 1. **Lease and intent recovery**: Verify `meta.schema_version` and check
-   registry coverage, acquire `lease('reconciler')` with `BEGIN IMMEDIATE`, and
+   registry coverage, acquire the `reconciler` role lease with
+   `BEGIN IMMEDIATE` (recording the run's `owner_id` and `fencing_epoch`), and
    reconcile aged `ops` rows stuck in `intent` against live external state
    (never auto-retrying destructive operations).
 2. **Lock-free collection**: Collect external snapshots while holding **no
    database locks**, enforcing a per-source hard timeout so a stalled host or
    CLI call cannot wedge the run.
 3. **Fenced atomic apply**: Open one short `BEGIN IMMEDIATE` transaction,
-   re-verify that `lease('reconciler')` still belongs to the current `run_id`
-   (aborting as `fenced_out` if not), apply each source that passed
-   completeness, monotonic-timestamp, and sanity checks, and record every
-   source outcome in `sync_runs`.
+   re-verify that the `reconciler` role lease still matches both the current
+   `run_id` (`owner_id`) and its acquired `fencing_epoch` (aborting as
+   `fenced_out` if either changed), apply each source that passed completeness,
+   monotonic-timestamp, and sanity checks, and record every source outcome in
+   `sync_runs`.
 4. **Checks, render, backup**: Execute registered checks over a dedicated
    read-only SQLite connection (`mode=ro`, `PRAGMA query_only=ON`), write any
    generated handoff atomically via temp-file rename, and run daily
@@ -66,24 +68,37 @@ terminate the wrapper or management shell itself.
 
 ### Rules
 
-1. **Use an explicit exit sentinel as the primary liveness signal**: Launch all
-   non-interactive CLI review agents through a single standardized command
-   template that tees output into a run log and appends an exit code line only
-   when the agent terminates:
+1. **Record completion outside the agent's output stream**: Never append an
+   `RC=` line to the agent's stdout/stderr log and treat it as proof of exit.
+   Because the agent's own output (or a tool it invokes) writes directly to
+   that log while the process is still alive, a printed `RC=0` line produces a
+   premature false-exit signal. Instead, launch non-interactive CLI review
+   agents through a single standardized wrapper that directs agent output to an
+   attempt-specific log and, only after the agent exits, atomically writes an
+   independent, attempt-specific completion record in a wrapper-controlled
+   state directory outside the agent's output stream:
 
    ```sh
-   cd <dedicated-worktree> && \
-     <cli-agent> <non-interactive-flags> "$(cat <inbox>/prompt.txt)" 2>&1 \
-     | tee <outbox>/run.log; echo "RC=${PIPESTATUS[0]}" >> <outbox>/run.log
+   cd <dedicated-worktree> || exit 1
+   rc=0
+   <cli-agent> <non-interactive-flags> "$(cat <inbox>/prompt.txt)" \
+     >"<outbox>/run.<nonce>.log" 2>&1 || rc=$?
+   tmp="<wrapper-state>/exit.<nonce>.json.tmp"
+   printf '{"nonce":"%s","exit_code":%d,"finished_at":"%s"}\n' \
+     "<nonce>" "$rc" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$tmp"
+   mv -f "$tmp" "<wrapper-state>/exit.<nonce>.json"
    ```
 
-   Presence of `RC=<int>` at the end of `run.log` proves the process exited
-   without racing process-table inspection.
+   Because `<wrapper-state>/exit.<nonce>.json` is keyed by the attempt nonce,
+   lives outside the agent's output stream, and is published via atomic rename
+   only after process termination, agent output cannot forge completion and
+   prior attempts cannot collide with it.
 2. **Keep search targets off the remote shell command line**: Deploy a small
-   read-only probe script to the remote host and pass active nonces over
-   `stdin` as JSON. Inside the script, inspect `ps -eo pid,lstart,args` with
-   fixed-string matching and explicitly exclude the probe script's own PID.
-   For ad-hoc command-line checks where a script is unavailable, use the
+   read-only probe script to the remote host and pass its request payload
+   (active attempt nonces, paths, and any harvested verdict paths to re-hash)
+   over `stdin` as JSON. Inside the script, inspect `ps -eo pid,lstart,args`
+   with fixed-string matching and explicitly exclude the probe script's own
+   PID. For ad-hoc command-line checks where a script is unavailable, use the
    bracketed pattern trick (`grep -E '[n]once'`) so the pattern text does not
    match itself literally.
 3. **Terminate by verified PID, never by broad pattern**: When cleaning up a
@@ -128,12 +143,18 @@ triggers avoidable cooldown outages.
    a single host-level status line.
 3. **One batched SSH call per active host**: When a host has active rounds,
    open one SSH connection running the pre-staged read-only probe script (with
-   one retry on transient connection drop during wakeup). Return a single JSON
-   document covering all active nonces on that host:
-   - verdict file tail line, SHA-256 hash, and mtime
-   - run-log tail lines (for `RC=` and quota-wall banners) and byte count
-   - evidence directory file count
-   - matching process PID, start time, and `/proc/<pid>/cwd`
+   one retry on transient connection drop during wakeup). Pass a JSON request
+   on `stdin` containing both `active_attempts` (active nonces and their
+   verdict, completion-record, log, and evidence paths) and
+   `harvested_verdicts` (paths of previously harvested verdicts on that host to
+   re-hash opportunistically). Return a single JSON document covering:
+   - for each active attempt: verdict file tail line, SHA-256 hash, and mtime;
+     independent completion record (`exit.<nonce>.json`) presence and parsed
+     fields; attempt log tail lines (for quota-wall banners) and byte count;
+     evidence directory file count; matching process PID, start time, and
+     `/proc/<pid>/cwd`
+   - for each requested harvested verdict path: current SHA-256 hash and mtime
+     for opportunistic tamper verification
    - full agent process list for orphan and lingering-session detection
 4. **Keep disk-activity scans local**: Detecting stalled workers by filesystem
    modification time (`find -newermt`, excluding `.git` and virtual
@@ -158,33 +179,38 @@ linger indefinitely waiting for more input.
    - The final non-empty line matches the verdict sentinel and echoes the
      current attempt's exact `NONCE` (rejecting half-writes, old sections, and
      stale attempts).
-   - The process has exited (`RC=` present in `run.log`). If the sentinel is
-     present while the process is still running, record `landed` only.
-   - Evidence minimums pass (non-empty evidence artifacts and run-log size
+   - The wrapper's independent, attempt-specific completion record
+     (`<wrapper-state>/exit.<nonce>.json`) exists outside the agent's output
+     stream, parses cleanly with matching `nonce` and integer `exit_code`, and
+     no live process matching `nonce` remains in the probe snapshot. If the
+     verdict sentinel is present before completion is recorded or while the
+     process is still alive, record `landed` only.
+   - Evidence minimums pass (non-empty evidence artifacts and attempt log size
      above a minimum floor). A valid verdict lacking evidence is marked `blind`
      and raises an alert instead of passing silently.
    Store the raw verdict line and free-form open-item text alongside the
    normalized verdict enum so minor vocabulary variations do not crash parsing.
-2. **Distinguish quota-wall behavior by launch mode**: If `run.log` records a
-   session or quota limit banner and has an `RC=` exit line, the non-interactive
-   process has exited: mark the round `walled`, record `wall_reset_at`, and
-   alert if it is not retried after reset. If no `RC=` line exists and the
-   process is still alive, an interactive session may be waiting to auto-resume;
-   do not double-dispatch until process state is resolved. Standardizing on a
-   single non-interactive launch wrapper eliminates lingering interactive
-   sessions.
+2. **Distinguish quota-wall behavior by launch mode**: If the attempt log
+   records a session or quota limit banner and the independent completion
+   record (`exit.<nonce>.json`) is present, the non-interactive process has
+   exited: mark the round `walled`, record `wall_reset_at`, and alert if it is
+   not retried after reset. If no completion record exists and the process is
+   still alive, an interactive session may be waiting to auto-resume; do not
+   double-dispatch until process state is resolved. Standardizing on a single
+   non-interactive launch wrapper eliminates lingering interactive sessions.
 3. **Enter a silence window after harvest**: Once the final active round on a
    remote host transitions to `harvested` (or `walled`/`blind`/`superseded`),
    no in-flight rounds remain on that host. The idle-skip precondition takes
    effect immediately, starting a silence window with zero SSH probes so the
    host can reach idle auto-pause cleanly.
 4. **Opportunistic post-harvest tamper checks**: Do not wake a sleeping host
-   solely to re-hash already harvested verdicts. Instead, verify harvested
-   verdict SHA-256 hashes opportunistically whenever another active round
-   already requires probing that host, and again inside explicit closure or
-   precheck gates. Whenever a retry attempt is dispatched for the same round,
-   kill and verify exit of all prior-attempt nonce processes first and mark
-   prior attempts `superseded`.
+   solely to re-hash already harvested verdicts. Instead, include previously
+   harvested verdict paths in the `harvested_verdicts` field of the batched
+   probe request whenever another active round already requires probing that
+   host, and verify them again inside explicit closure or precheck gates.
+   Whenever a retry attempt is dispatched for the same round, kill and verify
+   exit of all prior-attempt nonce processes first and mark prior attempts
+   `superseded`.
 
 ## 5. Session-store cleanup assumptions must be verified, not assumed
 
@@ -238,22 +264,27 @@ concurrency limits and duplicating work.
 ### Rules
 
 1. **Authority lives in a fenced lease, never in a text timestamp**: Maintain
-   a single `lease` row for `name = 'coordinator'` with `(holder, epoch,
-   acquired_at, renewed_at, expires_at)`. Coordinator A renews this lease at
-   the start of every turn.
-2. **Takeover requires lease expiry and bumps `epoch`**: Coordinator B runs
-   `lease takeover --as <B> --evidence <probe-summary>`. The transaction
-   succeeds only if `expires_at < now`, atomically updating `holder` and
-   incrementing `epoch`. Voluntary return to Coordinator A uses an explicit
-   `lease handover` command that likewise bumps `epoch`.
-3. **Check `(holder, epoch)` inside every write transaction**: Every mutating
-   coordinator command passes its actor identity and expected epoch (or checks
-   the live holder atomically in the write transaction). If Coordinator A wakes
-   up after takeover, its renewal or write fails fencing immediately and it
-   transitions to read-only mode.
+   a single row in `role_leases` for `role_key = 'coordinator'` recording the
+   current holder (`owner_id`), monotonic `fencing_epoch`, grant and heartbeat
+   timestamps, and `lease_until_utc`. Coordinator A renews this lease at the
+   start of every turn using its held `(owner_id, fencing_epoch)`.
+2. **Takeover requires lease expiry and bumps `fencing_epoch`**: Coordinator B
+   runs `lease takeover --as <B> --evidence <probe-summary>`. The transaction
+   succeeds only if `lease_until_utc < now`, atomically updating `owner_id` and
+   incrementing `fencing_epoch`. Voluntary return to Coordinator A uses an
+   explicit `lease handover` command that likewise increments `fencing_epoch`.
+3. **Require BOTH expected holder and epoch on every mutation**: Every mutating
+   coordinator command (including lease renewal) must supply both its actor
+   identity and the `fencing_epoch` it holds, and assert both
+   (`owner_id = :actor AND fencing_epoch = :expected_epoch`) inside the same
+   `BEGIN IMMEDIATE` write transaction. Never permit a holder-only check: after
+   an A -> B -> A takeover sequence, `owner_id` returns to A, so a holder-only
+   check would allow a stale pre-failover command from epoch 1 to overwrite
+   state written under epochs 2 and 3. Checking both holder and epoch rejects
+   stale turns immediately and forces them into read-only mode.
 4. **Decouple expiry detection from authority transfer**: The reconciler runs
    a read-only check (`C-COORD-LEASE`) that raises an alert when
-   `expires_at < now`, but the reconciler never steals or mutates the
+   `lease_until_utc < now`, but the reconciler never steals or mutates the
    coordinator lease itself. Standby coordinators inspect `lease status --json`
    rather than scraping prose handoff files.
 5. **Preserve mirror integrity across failover**: Because mirrors are owned
