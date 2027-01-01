@@ -1014,7 +1014,8 @@ def _validate_remote_basics(
     channel: str,
     *,
     allowed_modes: Sequence[str] | None = None,
-) -> tuple[str, tuple[str, ...]]:
+    hosts_cfg: hosts.HostsConfig | None = None,
+) -> tuple[str, tuple[str, ...], str]:
     if not _HEX40_RE.fullmatch(candidate_sha):
         raise CoordKitError(
             "INVALID_GIT_REF",
@@ -1025,30 +1026,149 @@ def _validate_remote_basics(
             "INVALID_INPUT",
             f"tmux session name must match {_SAFE_SESSION_RE.pattern}: {session!r}",
         )
-    modes = (
-        tuple(allowed_modes)
-        if allowed_modes is not None
-        else tuple(executor.get("allowed_modes") or ())
-    )
-    if not modes:
+    if (
+        not isinstance(channel, str)
+        or not channel.isascii()
+        or not _SAFE_TOKEN_RE.fullmatch(channel)
+    ):
+        raise CoordKitError(
+            "USAGE_ERROR",
+            f"invalid remote channel identifier {channel!r}",
+            detail={"channel": channel, "reason": "invalid_channel"},
+        )
+    exec_channel = executor.get("channel")
+    if not isinstance(exec_channel, str) or exec_channel != channel:
+        raise CoordKitError(
+            "EXECUTOR_MISMATCH",
+            (
+                f"executor bound to channel {exec_channel!r} cannot plan for "
+                f"channel {channel!r}"
+            ),
+            detail={
+                "channel": channel,
+                "executor_channel": exec_channel,
+                "reason": "executor_channel_mismatch",
+            },
+        )
+    exec_host = executor.get("host")
+    if exec_host is not None and exec_host != "remote":
+        raise CoordKitError(
+            "EXECUTOR_MISMATCH",
+            f"remote planner requires a remote executor, got host={exec_host!r}",
+            detail={
+                "channel": channel,
+                "host": exec_host,
+                "reason": "executor_host_mismatch",
+            },
+        )
+    exec_mode = executor.get("mode")
+    if exec_mode is not None and exec_mode not in REMOTE_LAUNCH_MODES:
+        raise CoordKitError(
+            "CHANNEL_MODE_FORBIDDEN",
+            f"executor mode {exec_mode!r} is not a remote launch mode",
+            detail={
+                "channel": channel,
+                "mode": mode,
+                "executor_mode": exec_mode,
+                "reason": "executor_mode_not_remote",
+            },
+        )
+    raw_exec_modes = executor.get("allowed_modes")
+    if isinstance(raw_exec_modes, (str, bytes)) or not isinstance(raw_exec_modes, Sequence):
+        configured_modes: tuple[str, ...] = ()
+    else:
+        configured_modes = tuple(raw_exec_modes)
+
+    if hosts_cfg is not None:
+        ch_cfg = hosts_cfg.channels.get(channel)
+        if ch_cfg is None or not ch_cfg.launch_modes:
+            raise CoordKitError(
+                "USAGE_ERROR",
+                f"channel {channel!r} is not configured in coord-hosts.toml",
+                detail={"channel": channel, "reason": "channel_not_configured"},
+            )
+        if not hosts_cfg.has_remote_host():
+            raise CoordKitError(
+                "USAGE_ERROR",
+                (
+                    f"remote launch mode {mode!r} for channel {channel!r} is disabled: "
+                    "remote host not configured ([hosts.remote] absent)"
+                ),
+                detail={
+                    "channel": channel,
+                    "mode": mode,
+                    "reason": "remote_host_not_configured",
+                },
+            )
+        if configured_modes != ch_cfg.launch_modes:
+            raise CoordKitError(
+                "EXECUTOR_MISMATCH",
+                (
+                    f"executor allowed_modes {list(configured_modes)} does not match "
+                    f"configured launch_modes {list(ch_cfg.launch_modes)} for {channel!r}"
+                ),
+                detail={
+                    "channel": channel,
+                    "executor_modes": list(configured_modes),
+                    "configured_modes": list(ch_cfg.launch_modes),
+                    "reason": "executor_modes_mismatch",
+                },
+            )
+        configured_modes = ch_cfg.launch_modes
+        cfg_cmd = _validate_launch_command(ch_cfg.launch_command, channel=channel)
+        exec_cmd = _validate_launch_command(executor.get("launch_command"), channel=channel)
+        if exec_cmd != cfg_cmd:
+            raise CoordKitError(
+                "EXECUTOR_MISMATCH",
+                f"executor launch_command does not match config for channel {channel!r}",
+                detail={"channel": channel, "reason": "executor_launch_command_mismatch"},
+            )
+        launch_command = cfg_cmd
+    else:
+        launch_command = _validate_launch_command(executor.get("launch_command"), channel=channel)
+
+    if not configured_modes:
         raise CoordKitError(
             "USAGE_ERROR",
             f"channel {channel!r} is not configured in coord-hosts.toml",
             detail={"channel": channel, "reason": "channel_not_configured"},
         )
-    if mode not in modes:
+    if allowed_modes is not None:
+        if isinstance(allowed_modes, (str, bytes)) or not isinstance(allowed_modes, Sequence):
+            raise CoordKitError(
+                "INVALID_INPUT",
+                "allowed_modes must be a sequence of mode tokens",
+                detail={"channel": channel},
+            )
+        requested_modes = tuple(allowed_modes)
+        if requested_modes != configured_modes:
+            raise CoordKitError(
+                "CHANNEL_MODE_FORBIDDEN",
+                (
+                    f"allowed_modes override is forbidden for channel {channel!r} "
+                    f"(configured {list(configured_modes)}, got {list(requested_modes)})"
+                ),
+                detail={
+                    "channel": channel,
+                    "mode": mode,
+                    "allowed_modes": list(configured_modes),
+                    "override_modes": list(requested_modes),
+                    "reason": "allowed_modes_override_forbidden",
+                },
+            )
+    if mode not in configured_modes or mode not in REMOTE_LAUNCH_MODES:
         raise CoordKitError(
             "CHANNEL_MODE_FORBIDDEN",
             f"mode {mode!r} not approved for {channel!r}",
-            detail={"channel": channel, "mode": mode, "allowed_modes": list(modes)},
+            detail={"channel": channel, "mode": mode, "allowed_modes": list(configured_modes)},
         )
-    alias = str(executor["ssh_alias"])
-    if not _SAFE_TOKEN_RE.fullmatch(alias):
+    alias = executor.get("ssh_alias")
+    if not isinstance(alias, str) or not _SAFE_TOKEN_RE.fullmatch(alias):
         raise CoordKitError(
             "EXECUTOR_MISMATCH",
             f"ssh alias is not a safe token: {alias!r}",
         )
-    return alias, modes
+    return alias, configured_modes, launch_command
 
 
 def _ssh_launcher_argv(
@@ -1099,23 +1219,24 @@ def prepare_remote_check_plan(
     nohup_reason: str | None,
     candidate_sha: str,
     allowed_modes: Sequence[str] | None = None,
+    hosts_cfg: hosts.HostsConfig | None = None,
 ) -> dict[str, Any]:
     """Prepare read-only remote detection before any reservation or ledger hold.
 
     Transfers only the reviewed launcher and a check params file; the remote
     ``check`` action creates nothing.
     """
-    alias, modes = _validate_remote_basics(
+    alias, modes, launch_command = _validate_remote_basics(
         executor,
         candidate_sha,
         session,
         mode,
         channel,
         allowed_modes=allowed_modes,
+        hosts_cfg=hosts_cfg,
     )
     prefix = remote_staging_prefix(request_key)
     remote_script, remote_check = f"{prefix}-launch.sh", f"{prefix}-check.json"
-    launch_command = _validate_launch_command(executor.get("launch_command"), channel=channel)
     script_text = build_remote_launch_script(
         channel,
         allowed_modes=modes,
@@ -1342,15 +1463,17 @@ def prepare_remote_transfer_plan(
     attachments: Sequence[Mapping[str, Any]],
     remote_environment: str | None = None,
     allowed_modes: Sequence[str] | None = None,
+    hosts_cfg: hosts.HostsConfig | None = None,
 ) -> dict[str, Any]:
     """Stage the fixed script, params, material, and attachments; emit strict argv lists."""
-    alias, modes = _validate_remote_basics(
+    alias, modes, launch_command = _validate_remote_basics(
         executor,
         candidate_sha,
         session,
         mode,
         channel,
         allowed_modes=allowed_modes,
+        hosts_cfg=hosts_cfg,
     )
     prefix = remote_staging_prefix(request_key)
     remote_script = f"{prefix}-launch.sh"
@@ -1358,7 +1481,6 @@ def prepare_remote_transfer_plan(
     remote_prompt = f"{prefix}-prompt.txt"
     remote_atts = [f"{prefix}-att{i}.bin" for i in range(len(attachments))]
 
-    launch_command = _validate_launch_command(executor.get("launch_command"), channel=channel)
     script_text = build_remote_launch_script(
         channel,
         allowed_modes=modes,
@@ -1452,6 +1574,20 @@ def build_local_managed_argv(
     material_file: Path,
 ) -> list[str]:
     """Build strict argv list (zero shell string, zero model injection) for managed_worker."""
+    exec_host = executor.get("host")
+    if exec_host is not None and exec_host != "local":
+        raise CoordKitError(
+            "EXECUTOR_MISMATCH",
+            f"managed_worker requires a local executor, got host={exec_host!r}",
+            detail={"channel": executor.get("channel"), "host": exec_host},
+        )
+    exec_mode = executor.get("mode")
+    if exec_mode is not None and exec_mode != "managed_worker":
+        raise CoordKitError(
+            "CHANNEL_MODE_FORBIDDEN",
+            f"managed_worker argv requires mode='managed_worker', got {exec_mode!r}",
+            detail={"channel": executor.get("channel"), "mode": exec_mode},
+        )
     agent = executor.get("worker_agent")
     if (
         not isinstance(agent, str)
