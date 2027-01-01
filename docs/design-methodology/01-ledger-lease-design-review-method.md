@@ -70,12 +70,13 @@ For every mirrored external source, verify three invariants:
 
 1. **Collection integrity and empty-drop guard**: Any transport failure,
    timeout, malformed payload, or non-zero exit status aborts ingestion for
-   that source and records `collect_failed` without mutating mirror rows. Even
-   when a probe exits cleanly, a sudden drop from a populated prior state to an
-   empty dataset must not be trusted blindly: accept zero entries only when
-   accompanied by independent confirmation that the upstream service responded
-   validly (such as a structured metadata envelope or a companion version
-   probe); otherwise quarantine the batch as `rejected_sanity`.
+   that source and records `collect_failed` without mutating mirror rows.
+   Quarantine an unverified empty batch as `rejected_sanity` rather than
+   letting it clear mirrored state. A collector returning zero records is
+   admissible only when an affirmative liveness signal (such as an upstream
+   health-check acknowledgment) accompanies the payload; enforcing this bar
+   when active rows would otherwise be marked `vanished` stops a silently
+   degraded exporter that exits zero from wiping the mirror.
 2. **Monotonic barrier**: Apply a snapshot only if
    `collected_at > last_applied_collected_at` for that source. This stops a
    delayed run resumed after host sleep from overwriting newer state.
