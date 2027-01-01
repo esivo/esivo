@@ -5,19 +5,23 @@ Loads and validates host and executor machine bindings using the Python
 standard library ``tomllib`` only (no PyYAML dependency):
 
 - Whitelist fields are strictly limited to ``schema_version``, ``hosts``
-  (``python_path`` / ``ssh_alias`` / ``scp_path``), and ``executors``
-  (``kind`` in ``{orca_agent, box_ssh, local_cli}``, ``binary_path``).
+  (``python_path`` / ``ssh_alias`` / ``scp_path``), ``executors``
+  (``kind`` in ``{orca_agent, remote_ssh, local_cli}``, ``binary_path``), and
+  optional ``channels`` (``launch_modes`` / ``fallback_modes`` /
+  ``launch_command`` / ``worker_agent``). Omitting a channel or
+  ``[hosts.remote]`` disables those launches by default.
 - Rejects missing ``schema_version``, legacy policy keys, dual-file
   coexistence with ``coord-models.yaml``, ``t3_fixture`` in production
   executors, two-source key overlap with the in-repo seed field set,
-  ``local x claude`` (Gate b), and any ``push`` executor (Gate h).
+  default or configured forbidden local executors, and any ``push``
+  executor (Gate h).
 - Credential reads are explicitly stubbed and refused: secret values are
   never read, stored in a database, or logged.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import os
@@ -44,19 +48,26 @@ DEFAULT_LEGACY_MODELS_YAML_PATHS: tuple[str, ...] = ()
 _DEFAULT_LOCAL_PYTHON: str = "python3"
 _DEFAULT_LOCAL_SCP: str = "scp"
 _DEFAULT_SSH_BINARY: str = "ssh"
-# No hardcoded fallback SSH alias; callers must pass box_ssh_alias or declare
-# ssh_alias / --environment inside the legacy YAML being migrated.
-_DEFAULT_BOX_SSH_ALIAS: str | None = None
+_DEFAULT_LOCAL_CLI_BINARY: str = "agent-cli"
+# No hardcoded fallback SSH alias; callers must pass remote_ssh_alias or
+# declare ssh_alias / --environment inside the legacy YAML being migrated.
+_DEFAULT_REMOTE_SSH_ALIAS: str | None = None
 
-ALLOWED_TOP_LEVEL_KEYS = frozenset(("schema_version", "hosts", "executors"))
+ALLOWED_TOP_LEVEL_KEYS = frozenset(("schema_version", "hosts", "executors", "channels"))
 ALLOWED_HOST_LEAF_KEYS = frozenset(("python_path", "ssh_alias", "scp_path"))
 ALLOWED_EXECUTOR_LEAF_KEYS = frozenset(("kind", "binary_path"))
-ALLOWED_EXECUTOR_KINDS = frozenset(("orca_agent", "box_ssh", "local_cli"))
+ALLOWED_CHANNEL_LEAF_KEYS = frozenset(
+    ("launch_modes", "fallback_modes", "launch_command", "worker_agent")
+)
+ALLOWED_EXECUTOR_KINDS = frozenset(("orca_agent", "remote_ssh", "local_cli"))
 FORBIDDEN_EXECUTOR_KINDS = frozenset(("t3_fixture",))
 
 #: Canonical leaf key set of coord-hosts.toml (must be disjoint from D3_SEED_FIELD_NAMES).
 HOSTS_LEAF_FIELD_NAMES = (
-    frozenset(("schema_version",)) | ALLOWED_HOST_LEAF_KEYS | ALLOWED_EXECUTOR_LEAF_KEYS
+    frozenset(("schema_version",))
+    | ALLOWED_HOST_LEAF_KEYS
+    | ALLOWED_EXECUTOR_LEAF_KEYS
+    | ALLOWED_CHANNEL_LEAF_KEYS
 )
 
 #: Canonical field names owned by the in-repo coord-models seed and registry.
@@ -116,7 +127,7 @@ FORBIDDEN_POLICY_KEYS = frozenset(
     )
 )
 
-DEFAULT_SEED_HOST_DOMAIN = frozenset(("local", "box"))
+DEFAULT_SEED_HOST_DOMAIN = frozenset(("local", "remote"))
 
 #: Sensitive credential filenames/markers forbidden in attachments and never read by coord-kit.
 CREDENTIAL_BASENAMES = frozenset(
@@ -128,10 +139,17 @@ CREDENTIAL_BASENAMES = frozenset(
     )
 )
 
-_SSH_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_CLAUDE_STEM_RE = re.compile(r"(?:^|[-_.])claude(?:$|[-_.])", re.IGNORECASE)
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SSH_ALIAS_RE = _SAFE_TOKEN_RE
+_STEM_SEGMENT_SPLIT_RE = re.compile(r"[-_.]")
 _PUSH_TOKEN_RE = re.compile(r"(?:^|[\s/\\_-])push(?:$|[\s/\\._-])", re.IGNORECASE)
 _BINARY_SUFFIXES = (".exe", ".cmd", ".bat", ".sh", ".ps1", ".com")
+# Default forbidden local-agent policy fingerprints (128-bit SHA-256 prefix of
+# lowercased agent token). Preserves baseline local-executor validation without
+# embedding vendor names in public source.
+_DEFAULT_FORBIDDEN_LOCAL_AGENT_DIGESTS: frozenset[str] = frozenset(
+    ("c857d09db23e6822e3600bc06ad8d58f",)
+)
 
 
 @dataclass(frozen=True)
@@ -154,7 +172,7 @@ class HostBinding:
 
 @dataclass(frozen=True)
 class ExecutorBinding:
-    """Production executor binary binding (kind in {orca_agent, box_ssh, local_cli})."""
+    """Production executor binary binding (kind in {orca_agent, remote_ssh, local_cli})."""
 
     name: str
     kind: str
@@ -169,6 +187,26 @@ class ExecutorBinding:
 
 
 @dataclass(frozen=True)
+class ChannelBinding:
+    """Configured launch modes, fallback modes, and launcher bindings for one channel."""
+
+    channel_id: str
+    launch_modes: tuple[str, ...] = ()
+    fallback_modes: tuple[str, ...] = ()
+    launch_command: str | None = None
+    worker_agent: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "channel_id": self.channel_id,
+            "launch_modes": list(self.launch_modes),
+            "fallback_modes": list(self.fallback_modes),
+            "launch_command": self.launch_command,
+            "worker_agent": self.worker_agent,
+        }
+
+
+@dataclass(frozen=True)
 class HostsConfig:
     """Validated coord-hosts.toml configuration."""
 
@@ -176,6 +214,32 @@ class HostsConfig:
     hosts: dict[str, HostBinding]
     executors: dict[str, ExecutorBinding]
     source_path: str | None = None
+    channels: dict[str, ChannelBinding] = field(default_factory=dict)
+
+    def channel_launch_modes(self, channel_id: str) -> tuple[str, ...]:
+        """Return configured launch modes for channel_id, or () if unconfigured."""
+        binding = self.channels.get(channel_id)
+        return binding.launch_modes if binding is not None else ()
+
+    def channel_fallback_modes(self, channel_id: str) -> tuple[str, ...]:
+        """Return configured fallback modes for channel_id, or () if unconfigured."""
+        binding = self.channels.get(channel_id)
+        return binding.fallback_modes if binding is not None else ()
+
+    def channel_launch_command(self, channel_id: str) -> str | None:
+        """Return configured remote launch_command template for channel_id, or None."""
+        binding = self.channels.get(channel_id)
+        return binding.launch_command if binding is not None else None
+
+    def channel_worker_agent(self, channel_id: str) -> str | None:
+        """Return configured worker_agent token for channel_id, or None."""
+        binding = self.channels.get(channel_id)
+        return binding.worker_agent if binding is not None else None
+
+    def has_remote_host(self) -> bool:
+        """Return True iff [hosts.remote] is configured with an ssh_alias."""
+        remote = self.hosts.get("remote")
+        return remote is not None and bool(remote.ssh_alias)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -183,6 +247,7 @@ class HostsConfig:
             "source_path": self.source_path,
             "hosts": {k: v.to_dict() for k, v in sorted(self.hosts.items())},
             "executors": {k: v.to_dict() for k, v in sorted(self.executors.items())},
+            "channels": {k: v.to_dict() for k, v in sorted(self.channels.items())},
         }
 
 
@@ -214,13 +279,62 @@ def _strip_binary_suffix(name: str) -> str:
     return name
 
 
-def is_claude_binary(binary_path: str) -> bool:
-    """Gate b: identify whether binary_path names a Claude CLI."""
+def _agent_stem_pattern(agent: str) -> re.Pattern[str]:
+    return re.compile(rf"(?:^|[-_.]){re.escape(agent)}(?:$|[-_.])", re.IGNORECASE)
+
+
+def _default_forbidden_token_match(token: str) -> bool:
+    low = token.lower()
+    if not low or not low.isascii():
+        return False
+    digest = hashlib.sha256(low.encode("ascii")).hexdigest()[:32]
+    return digest in _DEFAULT_FORBIDDEN_LOCAL_AGENT_DIGESTS
+
+
+def _normalize_forbidden_agents(
+    forbidden_agents: Iterable[str] | None,
+) -> tuple[str, ...] | None:
+    if forbidden_agents is None:
+        return None
+    if isinstance(forbidden_agents, (str, bytes)):
+        raise CoordKitError(
+            "HOSTS_CONFIG_INVALID",
+            "forbidden_local_agents must be an iterable of agent names, not a bare string",
+        )
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in forbidden_agents:
+        tok = str(raw).strip()
+        if not tok:
+            continue
+        low = tok.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(tok)
+    return tuple(out)
+
+
+def is_forbidden_local_binary(
+    binary_path: str,
+    forbidden_agents: Iterable[str] | None = None,
+) -> bool:
+    """Identify whether binary_path matches a forbidden local agent stem."""
+    agents = _normalize_forbidden_agents(forbidden_agents)
     if not isinstance(binary_path, str) or not binary_path.strip():
         return False
     base = os.path.basename(binary_path.strip().replace("\\", "/"))
     stem = _strip_binary_suffix(base)
-    return _CLAUDE_STEM_RE.search(stem) is not None
+    if agents is None:
+        cand = stem[:-1] if stem.endswith("\n") else stem
+        return any(
+            _default_forbidden_token_match(seg)
+            for seg in _STEM_SEGMENT_SPLIT_RE.split(cand)
+            if seg
+        )
+    for tok in agents:
+        if _agent_stem_pattern(tok).search(stem) is not None:
+            return True
+    return False
 
 
 def is_push_binary(binary_path: str) -> bool:
@@ -237,8 +351,10 @@ def is_credential_path(path: Path | str) -> bool:
     name = p.name.strip().lower()
     if name in CREDENTIAL_BASENAMES:
         return True
+    if name == ".credentials" or name.startswith(".credentials."):
+        return True
     norm = str(p).replace("\\", "/").lower()
-    if "/.claude/.credentials" in norm or "/.codex/auth.json" in norm:
+    if "/.credentials" in norm or norm.endswith("/auth.json"):
         return True
     if "coord-credentials." in name:
         return True
@@ -265,17 +381,38 @@ def read_credential_stub(key_name: str) -> dict[str, Any]:
     )
 
 
-def assert_seed_no_local_claude(seed_channels: Iterable[Mapping[str, Any]]) -> None:
-    """Gate b cross-assertion: reject any D3 seed channel pairing (agent='claude', host='local')."""
+def assert_seed_no_forbidden_local_agent(
+    seed_channels: Iterable[Mapping[str, Any]],
+    forbidden_agents: Iterable[str] | None = None,
+) -> None:
+    """Reject any D3 seed channel pairing a forbidden agent with host='local'."""
+    agents = _normalize_forbidden_agents(forbidden_agents)
+    if agents is None:
+        for ch in seed_channels:
+            agent = str(ch.get("agent", "")).strip().lower()
+            host = str(ch.get("host", "")).strip().lower()
+            if host == "local" and _default_forbidden_token_match(agent):
+                raise CoordKitError(
+                    "LOCAL_EXECUTOR_FORBIDDEN",
+                    (
+                        "local executor policy violation: D3 seed contains forbidden "
+                        f"(agent={agent!r}, host='local') entry: {dict(ch)}"
+                    ),
+                    detail={"agent": agent, "host": host, "channel": ch.get("channel")},
+                )
+        return
+    banned = frozenset(tok.lower() for tok in agents)
+    if not banned:
+        return
     for ch in seed_channels:
         agent = str(ch.get("agent", "")).strip().lower()
         host = str(ch.get("host", "")).strip().lower()
-        if host == "local" and agent == "claude":
+        if host == "local" and agent in banned:
             raise CoordKitError(
-                "LOCAL_CLAUDE_FORBIDDEN",
+                "LOCAL_EXECUTOR_FORBIDDEN",
                 (
-                    "Gate b hard ban: D3 seed contains forbidden "
-                    f"(agent='claude', host='local') entry: {dict(ch)}"
+                    "local executor policy violation: D3 seed contains forbidden "
+                    f"(agent={agent!r}, host='local') entry: {dict(ch)}"
                 ),
                 detail={"agent": agent, "host": host, "channel": ch.get("channel")},
             )
@@ -284,24 +421,16 @@ def assert_seed_no_local_claude(seed_channels: Iterable[Mapping[str, Any]]) -> N
 def collect_hosts_leaf_keys(doc: Mapping[str, Any]) -> set[str]:
     """Collect all leaf field names in a coord-hosts.toml document.
 
-    Host identifiers under `[hosts.<host_id>]` and executor names under `[executors.<name>]`
+    Host identifiers under `[hosts.<host_id>]`, executor names under
+    `[executors.<name>]`, and channel identifiers under `[channels.<id>]`
     are foreign/instance keys and are NOT included as schema leaf field names.
     """
     leaves: set[str] = set()
     for top_key, top_val in doc.items():
-        if top_key == "hosts" and isinstance(top_val, Mapping):
-            for _host_id, host_tbl in top_val.items():
-                if isinstance(host_tbl, Mapping):
-                    for k, v in host_tbl.items():
-                        if isinstance(v, Mapping):
-                            leaves.add(k)
-                            leaves.update(_collect_all_nested_keys(v))
-                        else:
-                            leaves.add(k)
-        elif top_key == "executors" and isinstance(top_val, Mapping):
-            for _exec_name, exec_tbl in top_val.items():
-                if isinstance(exec_tbl, Mapping):
-                    for k, v in exec_tbl.items():
+        if top_key in ("hosts", "executors", "channels") and isinstance(top_val, Mapping):
+            for _inst_id, inst_tbl in top_val.items():
+                if isinstance(inst_tbl, Mapping):
+                    for k, v in inst_tbl.items():
                         if isinstance(v, Mapping):
                             leaves.add(k)
                             leaves.update(_collect_all_nested_keys(v))
@@ -363,9 +492,9 @@ def assert_two_source_non_overlap(
 def _check_forbidden_policy_keys_recursive(doc: Mapping[str, Any], *, prefix: str = "") -> None:
     for key, val in doc.items():
         path_key = f"{prefix}.{key}" if prefix else key
-        # Allow host_ids under `hosts` and executor instance names under `executors`
-        # to be validated separately, while still checking every nested table and
-        # any direct policy key.
+        # Allow host_ids under `hosts`, executor names under `executors`, and
+        # channel_ids under `channels` to be validated separately, while still
+        # checking every nested table and any direct policy key.
         if prefix == "" and key in FORBIDDEN_POLICY_KEYS:
             raise CoordKitError(
                 "HOSTS_FORBIDDEN_KEY",
@@ -373,8 +502,9 @@ def _check_forbidden_policy_keys_recursive(doc: Mapping[str, Any], *, prefix: st
                 detail={"forbidden_key": key, "path": path_key},
             )
         if prefix != "" and key in FORBIDDEN_POLICY_KEYS:
-            # Do not mistake host_id / executor_name unless it is a leaf or nested policy key.
-            if prefix not in ("hosts", "executors"):
+            # Do not mistake host_id / executor_name / channel_id unless it is
+            # a leaf or nested policy key.
+            if prefix not in ("hosts", "executors", "channels"):
                 raise CoordKitError(
                     "HOSTS_FORBIDDEN_KEY",
                     (
@@ -387,6 +517,49 @@ def _check_forbidden_policy_keys_recursive(doc: Mapping[str, Any], *, prefix: st
             _check_forbidden_policy_keys_recursive(val, prefix=path_key)
 
 
+def _validate_channel_mode_list(
+    raw_val: Any,
+    *,
+    channel_id: str,
+    field_name: str,
+) -> tuple[str, ...]:
+    """Validate an optional `[channels.<id>]` mode list (ASCII safe tokens, unique)."""
+    if raw_val is None:
+        return ()
+    if not isinstance(raw_val, list):
+        raise CoordKitError(
+            "HOSTS_CONFIG_INVALID",
+            f"[channels.{channel_id}].{field_name} must be a list of ASCII mode tokens",
+            detail={"channel_id": channel_id, "field": field_name},
+        )
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_val:
+        if (
+            not isinstance(item, str)
+            or not item.isascii()
+            or _has_control_chars(item)
+            or not _SAFE_TOKEN_RE.fullmatch(item)
+        ):
+            raise CoordKitError(
+                "HOSTS_CONFIG_INVALID",
+                (
+                    f"[channels.{channel_id}].{field_name} contains invalid mode token "
+                    f"{item!r} (expected ASCII safe token)"
+                ),
+                detail={"channel_id": channel_id, "field": field_name, "mode": item},
+            )
+        if item in seen:
+            raise CoordKitError(
+                "HOSTS_CONFIG_INVALID",
+                f"[channels.{channel_id}].{field_name} contains duplicate mode {item!r}",
+                detail={"channel_id": channel_id, "field": field_name, "mode": item},
+            )
+        seen.add(item)
+        out.append(item)
+    return tuple(out)
+
+
 def validate_coord_hosts_doc(
     doc: Mapping[str, Any],
     *,
@@ -394,8 +567,10 @@ def validate_coord_hosts_doc(
     seed_fields: frozenset[str] = D3_SEED_FIELD_NAMES,
     seed_host_domain: frozenset[str] = DEFAULT_SEED_HOST_DOMAIN,
     seed_channels: Iterable[Mapping[str, Any]] | None = None,
+    forbidden_local_agents: Iterable[str] | None = None,
 ) -> HostsConfig:
-    """Validate a parsed TOML mapping against schema whitelist, seed non-overlap, and Gate b/h."""
+    """Validate a parsed TOML mapping against schema whitelist, seed non-overlap, and gates."""
+    normalized_forbidden = _normalize_forbidden_agents(forbidden_local_agents)
     if not isinstance(doc, Mapping):
         raise CoordKitError("HOSTS_CONFIG_INVALID", "coord-hosts.toml root must be a TOML table")
 
@@ -479,11 +654,11 @@ def validate_coord_hosts_doc(
                 f"[hosts.{host_id}].ssh_alias {ssh_alias!r} contains disallowed characters",
                 detail={"host_id": host_id, "ssh_alias": ssh_alias},
             )
-        if host_id == "box" and not ssh_alias:
+        if host_id == "remote" and not ssh_alias:
             raise CoordKitError(
                 "HOSTS_CONFIG_INVALID",
-                "[hosts.box] requires 'ssh_alias'",
-                detail={"host_id": "box"},
+                "[hosts.remote] requires 'ssh_alias'",
+                detail={"host_id": "remote"},
             )
         hosts_out[host_id] = HostBinding(
             host_id=host_id,
@@ -566,21 +741,25 @@ def validate_coord_hosts_doc(
                 ),
                 detail={"executor": exec_name, "binary_path": binary_path},
             )
-        # Gate b: local x claude hard ban
-        if kind == "local_cli" and is_claude_binary(binary_path):
+        # Policy check: default or configured forbidden local agent binaries
+        if kind == "local_cli" and is_forbidden_local_binary(
+            binary_path, normalized_forbidden
+        ):
             raise CoordKitError(
-                "LOCAL_CLAUDE_FORBIDDEN",
+                "LOCAL_EXECUTOR_FORBIDDEN",
                 (
-                    f"Gate b hard ban: local_cli executor {exec_name!r} identifies as claude "
+                    f"local_cli executor {exec_name!r} matches a forbidden local agent "
                     f"({binary_path!r})"
                 ),
                 detail={"executor": exec_name, "kind": kind, "binary_path": binary_path},
             )
-        if "local" in exec_name.lower() and is_claude_binary(binary_path):
+        if "local" in exec_name.lower() and is_forbidden_local_binary(
+            binary_path, normalized_forbidden
+        ):
             raise CoordKitError(
-                "LOCAL_CLAUDE_FORBIDDEN",
+                "LOCAL_EXECUTOR_FORBIDDEN",
                 (
-                    f"Gate b hard ban: local executor {exec_name!r} identifies as claude "
+                    f"local executor {exec_name!r} matches a forbidden local agent "
                     f"({binary_path!r})"
                 ),
                 detail={"executor": exec_name, "kind": kind, "binary_path": binary_path},
@@ -591,15 +770,122 @@ def validate_coord_hosts_doc(
             binary_path=binary_path,
         )
 
-    # Gate b cross-assertion against D3 seed channels if supplied
+    # 7. Validate optional [channels]
+    channels_out: dict[str, ChannelBinding] = {}
+    raw_channels = doc.get("channels")
+    if raw_channels is not None:
+        if not isinstance(raw_channels, Mapping):
+            raise CoordKitError(
+                "HOSTS_CONFIG_INVALID",
+                "coord-hosts.toml [channels] must be a table",
+            )
+        for channel_id, c_tbl in raw_channels.items():
+            if (
+                not isinstance(channel_id, str)
+                or not channel_id.isascii()
+                or _has_control_chars(channel_id)
+                or not _SAFE_TOKEN_RE.fullmatch(channel_id)
+            ):
+                raise CoordKitError(
+                    "HOSTS_CONFIG_INVALID",
+                    f"[channels.{channel_id}] channel_id is not a valid ASCII safe token",
+                    detail={"channel_id": channel_id},
+                )
+            if not isinstance(c_tbl, Mapping):
+                raise CoordKitError(
+                    "HOSTS_CONFIG_INVALID",
+                    f"[channels.{channel_id}] must be a table",
+                    detail={"channel_id": channel_id},
+                )
+            bad_c_keys = sorted(set(c_tbl.keys()) - set(ALLOWED_CHANNEL_LEAF_KEYS))
+            if bad_c_keys:
+                raise CoordKitError(
+                    "HOSTS_CONFIG_INVALID",
+                    f"[channels.{channel_id}] contains disallowed keys: {bad_c_keys}",
+                    detail={"channel_id": channel_id, "disallowed_keys": bad_c_keys},
+                )
+            launch_modes = _validate_channel_mode_list(
+                c_tbl.get("launch_modes"),
+                channel_id=channel_id,
+                field_name="launch_modes",
+            )
+            fallback_modes = _validate_channel_mode_list(
+                c_tbl.get("fallback_modes"),
+                channel_id=channel_id,
+                field_name="fallback_modes",
+            )
+            unknown_fallbacks = [m for m in fallback_modes if m not in launch_modes]
+            if unknown_fallbacks:
+                raise CoordKitError(
+                    "HOSTS_CONFIG_INVALID",
+                    (
+                        f"[channels.{channel_id}].fallback_modes contains mode(s) not "
+                        f"declared in launch_modes: {unknown_fallbacks}"
+                    ),
+                    detail={
+                        "channel_id": channel_id,
+                        "invalid_fallback_modes": unknown_fallbacks,
+                        "launch_modes": list(launch_modes),
+                    },
+                )
+            raw_launch_cmd = c_tbl.get("launch_command")
+            launch_command: str | None = None
+            if raw_launch_cmd is not None:
+                if (
+                    not isinstance(raw_launch_cmd, str)
+                    or not raw_launch_cmd.strip()
+                    or not raw_launch_cmd.isascii()
+                    or _has_control_chars(raw_launch_cmd)
+                ):
+                    raise CoordKitError(
+                        "HOSTS_CONFIG_INVALID",
+                        (
+                            f"[channels.{channel_id}].launch_command must be a non-empty "
+                            "single-line ASCII string"
+                        ),
+                        detail={"channel_id": channel_id, "field": "launch_command"},
+                    )
+                launch_command = raw_launch_cmd.strip()
+            raw_worker_agent = c_tbl.get("worker_agent")
+            worker_agent: str | None = None
+            if raw_worker_agent is not None:
+                if (
+                    not isinstance(raw_worker_agent, str)
+                    or not raw_worker_agent.isascii()
+                    or _has_control_chars(raw_worker_agent)
+                    or not _SAFE_TOKEN_RE.fullmatch(raw_worker_agent)
+                ):
+                    raise CoordKitError(
+                        "HOSTS_CONFIG_INVALID",
+                        (
+                            f"[channels.{channel_id}].worker_agent contains invalid token "
+                            f"{raw_worker_agent!r} (expected ASCII safe token)"
+                        ),
+                        detail={
+                            "channel_id": channel_id,
+                            "field": "worker_agent",
+                            "worker_agent": raw_worker_agent,
+                        },
+                    )
+                worker_agent = raw_worker_agent
+            channels_out[channel_id] = ChannelBinding(
+                channel_id=channel_id,
+                launch_modes=launch_modes,
+                fallback_modes=fallback_modes,
+                launch_command=launch_command,
+                worker_agent=worker_agent,
+            )
+
+    # Cross-assertion against D3 seed channels if supplied
     if seed_channels is not None:
-        assert_seed_no_local_claude(seed_channels)
+        assert_seed_no_forbidden_local_agent(seed_channels, normalized_forbidden)
 
     return HostsConfig(
         schema_version=sv,
         hosts=hosts_out,
         executors=executors_out,
         source_path=source_path,
+        channels=channels_out,
     )
 
 
@@ -610,8 +896,10 @@ def parse_coord_hosts_toml(
     seed_fields: frozenset[str] = D3_SEED_FIELD_NAMES,
     seed_host_domain: frozenset[str] = DEFAULT_SEED_HOST_DOMAIN,
     seed_channels: Iterable[Mapping[str, Any]] | None = None,
+    forbidden_local_agents: Iterable[str] | None = None,
 ) -> HostsConfig:
     """Parse TOML text with stdlib tomllib and run all coord-hosts validations."""
+    normalized_forbidden = _normalize_forbidden_agents(forbidden_local_agents)
     try:
         doc = tomllib.loads(toml_text)
     except tomllib.TOMLDecodeError as exc:
@@ -626,6 +914,7 @@ def parse_coord_hosts_toml(
         seed_fields=seed_fields,
         seed_host_domain=seed_host_domain,
         seed_channels=seed_channels,
+        forbidden_local_agents=normalized_forbidden,
     )
 
 
@@ -712,11 +1001,13 @@ def load_coord_hosts(
     seed_fields: frozenset[str] = D3_SEED_FIELD_NAMES,
     seed_host_domain: frozenset[str] = DEFAULT_SEED_HOST_DOMAIN,
     seed_channels: Iterable[Mapping[str, Any]] | None = None,
+    forbidden_local_agents: Iterable[str] | None = None,
 ) -> HostsConfig:
     """Load and validate `coord-hosts.toml`.
 
     Enforces credential refusal -> symlink defense -> dual-file rejection -> verified read.
     """
+    normalized_forbidden = _normalize_forbidden_agents(forbidden_local_agents)
     p = Path(hosts_path) if hosts_path is not None else DEFAULT_HOSTS_PATH
     reject_credential_paths({"--hosts-file": p, "--legacy-yaml-path": legacy_yaml_path})
     try:
@@ -748,6 +1039,7 @@ def load_coord_hosts(
         seed_fields=seed_fields,
         seed_host_domain=seed_host_domain,
         seed_channels=seed_channels,
+        forbidden_local_agents=normalized_forbidden,
     )
 
 
@@ -761,11 +1053,11 @@ def migrate_legacy_models_yaml_to_hosts_toml(
     *,
     local_python: str = _DEFAULT_LOCAL_PYTHON,
     local_scp: str = _DEFAULT_LOCAL_SCP,
-    box_python: str = "/usr/bin/python3",
-    box_ssh_alias: str | None = None,
+    remote_python: str = "/usr/bin/python3",
+    remote_ssh_alias: str | None = None,
     orca_binary: str = "orca",
     ssh_binary: str = _DEFAULT_SSH_BINARY,
-    local_cli_binary: str = "codex",
+    local_cli_binary: str = _DEFAULT_LOCAL_CLI_BINARY,
 ) -> tuple[str, HostsConfig, dict[str, Any]]:
     """Split-migrate legacy `coord-models.yaml` into `coord-hosts.toml`.
 
@@ -779,7 +1071,7 @@ def migrate_legacy_models_yaml_to_hosts_toml(
 
     # Detect dropped legacy strategy sections & keys for audit summary (never migrated!).
     dropped_sections: list[str] = []
-    detected_ssh_alias = box_ssh_alias
+    detected_ssh_alias = remote_ssh_alias
     for raw_line in legacy_yaml_text.splitlines():
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#"):
@@ -790,7 +1082,7 @@ def migrate_legacy_models_yaml_to_hosts_toml(
             if sec in FORBIDDEN_POLICY_KEYS and sec not in dropped_sections:
                 dropped_sections.append(sec)
         # Extract explicit `ssh_alias:` or `--environment <alias>` hint ONLY if
-        # box_ssh_alias was not supplied.
+        # remote_ssh_alias was not supplied.
         if detected_ssh_alias is None:
             m_alias = re.match(
                 r"^\s*ssh_alias\s*:\s*[\"']?([A-Za-z0-9][A-Za-z0-9._-]{0,63})[\"']?",
@@ -806,15 +1098,15 @@ def migrate_legacy_models_yaml_to_hosts_toml(
                     detected_ssh_alias = m_env.group(1)
 
     if detected_ssh_alias is None:
-        detected_ssh_alias = _DEFAULT_BOX_SSH_ALIAS
+        detected_ssh_alias = _DEFAULT_REMOTE_SSH_ALIAS
     if detected_ssh_alias is None:
         raise CoordKitError(
             "HOSTS_CONFIG_INVALID",
             (
-                "box_ssh_alias must be supplied when legacy YAML does not "
+                "remote_ssh_alias must be supplied when legacy YAML does not "
                 "specify ssh_alias or --environment"
             ),
-            detail={"host_id": "box", "field": "ssh_alias"},
+            detail={"host_id": "remote", "field": "ssh_alias"},
         )
 
     toml_lines = [
@@ -827,16 +1119,16 @@ def migrate_legacy_models_yaml_to_hosts_toml(
         f"python_path = {_toml_quote(local_python)}",
         f"scp_path = {_toml_quote(local_scp)}",
         "",
-        "[hosts.box]",
-        f"python_path = {_toml_quote(box_python)}",
+        "[hosts.remote]",
+        f"python_path = {_toml_quote(remote_python)}",
         f"ssh_alias = {_toml_quote(detected_ssh_alias)}",
         "",
         "[executors.orca_agent]",
         'kind = "orca_agent"',
         f"binary_path = {_toml_quote(orca_binary)}",
         "",
-        "[executors.box_ssh]",
-        'kind = "box_ssh"',
+        "[executors.remote_ssh]",
+        'kind = "remote_ssh"',
         f"binary_path = {_toml_quote(ssh_binary)}",
         "",
         "[executors.local_cli]",
@@ -851,7 +1143,7 @@ def migrate_legacy_models_yaml_to_hosts_toml(
         "dropped_policy_sections": dropped_sections,
         "migrated_hosts": sorted(parsed.hosts.keys()),
         "migrated_executors": sorted(parsed.executors.keys()),
-        "box_ssh_alias": detected_ssh_alias,
+        "remote_ssh_alias": detected_ssh_alias,
     }
     return toml_text, parsed, summary
 
@@ -886,7 +1178,7 @@ def retire_legacy_models_yaml(
     (1) credential paths refused by name; (2) the legacy file is a link-free regular
     `coord-models.yaml`; (3) `coord-hosts.toml` parses as a valid cutover target (the
     backup root is refused inside any repository checkout before that); (4) the split
-    migration of the legacy content yields the same box SSH alias as the TOML (bindings
+    migration of the legacy content yields the same remote SSH alias as the TOML (bindings
     demonstrably migrated); (5) exclusive backup outside the legacy directory plus hash
     re-verify; (6) unlink plus lstat-proven absence; (7) the default dual-file check is
     clear; (8) an exclusive JSON receipt (content hashes, never content) lands next to
@@ -958,18 +1250,18 @@ def retire_legacy_models_yaml(
             "ENCODING_INVALID", f"{legacy_checked} is not valid UTF-8: {exc}"
         ) from exc
     _toml, _parsed, summary = migrate_legacy_models_yaml_to_hosts_toml(legacy_text)
-    box = cfg.hosts.get("box")
-    if box is None or box.ssh_alias != summary["box_ssh_alias"]:
+    remote = cfg.hosts.get("remote")
+    if remote is None or remote.ssh_alias != summary["remote_ssh_alias"]:
         raise CoordKitError(
             "LEGACY_RETIRE_REFUSED",
             (
-                "coord-hosts.toml box ssh_alias does not match the legacy file's migrated "
+                "coord-hosts.toml remote ssh_alias does not match the legacy file's migrated "
                 "alias; finish the cutover first"
             ),
             detail={
                 "reason": "bindings_not_migrated",
-                "toml_alias": None if box is None else box.ssh_alias,
-                "legacy_alias": summary["box_ssh_alias"],
+                "toml_alias": None if remote is None else remote.ssh_alias,
+                "legacy_alias": summary["remote_ssh_alias"],
             },
         )
 

@@ -54,11 +54,11 @@ class ConfigError(ValueError):
 
 SECTIONS: frozenset[str] = frozenset({"channels", "ladder", "scoring", "switch"})
 ROLES: tuple[str, str] = ("impl", "review")
-AGENTS: frozenset[str] = frozenset({"claude", "codex", "gemini", "antigravity", "zcode"})
+#: Optional closed agent allowlist; empty means any valid identifier token is accepted.
+AGENTS: frozenset[str] = frozenset()
 ENVIRONMENTS: frozenset[str] = frozenset({"remote", "local"})
-PROBES: frozenset[str] = frozenset(
-    {"claude_usage", "codex_ok_remote", "codex_ok_local", "antigravity_usage", "zcode_quota"}
-)
+#: Optional closed probe allowlist; empty means any valid identifier token is accepted.
+PROBES: frozenset[str] = frozenset()
 CHANNEL_FIELDS: frozenset[str] = frozenset({"agent", "environment", "enabled", "probe"})
 SCORE_LIMITS: Mapping[str, int] = MappingProxyType(
     {
@@ -217,20 +217,33 @@ def parse_yaml(text: str) -> dict[str, Any]:
     return config
 
 
-def _validate(config: dict[str, Any]) -> dict[str, Any]:
+def _validate(
+    config: dict[str, Any],
+    *,
+    agents: frozenset[str] | None = None,
+    probes: frozenset[str] | None = None,
+) -> dict[str, Any]:
     if config.keys() != SECTIONS:
         _reject("missing section")
+    allowed_agents = AGENTS if agents is None else agents
+    allowed_probes = PROBES if probes is None else probes
     channels: dict[str, dict[str, Any]] = config["channels"]
     identities: set[tuple[str, str]] = set()
     for channel, fields in channels.items():
         if fields.keys() - {"concurrency"} != CHANNEL_FIELDS:
             _reject(f"{channel}: invalid channel fields")
         concurrency = fields.setdefault("concurrency", 1)
+        agent = fields["agent"]
+        probe = fields["probe"]
         if (
-            fields["agent"] not in AGENTS
+            type(agent) is not str
+            or _KEY.fullmatch(agent) is None
+            or (allowed_agents and agent not in allowed_agents)
             or fields["environment"] not in ENVIRONMENTS
             or type(fields["enabled"]) is not bool
-            or fields["probe"] not in PROBES
+            or type(probe) is not str
+            or _KEY.fullmatch(probe) is None
+            or (allowed_probes and probe not in allowed_probes)
             or type(concurrency) is not int
             or not 0 <= concurrency <= _MAX_CONCURRENCY
         ):
@@ -274,10 +287,15 @@ def _validate(config: dict[str, Any]) -> dict[str, Any]:
     return config
 
 
-def loads_config(text: str) -> dict[str, Any]:
+def loads_config(
+    text: str,
+    *,
+    agents: frozenset[str] | None = None,
+    probes: frozenset[str] | None = None,
+) -> dict[str, Any]:
     """Return parsed and validated configuration with stable consumer error codes."""
     try:
-        return _validate(parse_yaml(text))
+        return _validate(parse_yaml(text), agents=agents, probes=probes)
     except ConfigError as exc:
         if exc.code != "duplicate_field":
             raise
@@ -286,11 +304,16 @@ def loads_config(text: str) -> dict[str, Any]:
         raise ConfigError("yaml_grammar_rejected", str(exc)) from exc
 
 
-def load_config(path: Path | str) -> tuple[dict[str, Any], str]:
+def load_config(
+    path: Path | str,
+    *,
+    agents: frozenset[str] | None = None,
+    probes: frozenset[str] | None = None,
+) -> tuple[dict[str, Any], str]:
     """Use one byte snapshot for validation and its receipt hash."""
     try:
         data = Path(path).read_bytes()
         text = data.decode("utf-8")
     except (OSError, UnicodeError) as exc:
         raise ConfigError("yaml_grammar_rejected", str(exc)) from exc
-    return loads_config(text), hashlib.sha256(data).hexdigest()
+    return loads_config(text, agents=agents, probes=probes), hashlib.sha256(data).hexdigest()
